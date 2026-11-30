@@ -1,0 +1,1 @@
+{"name":"cordova-plugin-company-hot-update","version":"0.1.0","description":"Signed JavaScript hotfix proof of concept","cordova":{"id":"cordova-plugin-company-hot-update","platforms":["android","ios"]},"keywords":["ecosystem:cordova","cordova-android","cordova-ios"],"private":true}

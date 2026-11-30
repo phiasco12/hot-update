@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plugin xmlns="http://apache.org/cordova/ns/plugins/1.0" xmlns:android="http://schemas.android.com/apk/res/android" id="cordova-plugin-company-hot-update" version="0.1.0">
+  <name>CompanyHotUpdate</name>
+  <js-module src="www/hot-update.js" name="HotUpdate"><clobbers target="cordova.plugins.hotUpdate" /></js-module>
+  <platform name="android">
+    <config-file target="res/xml/config.xml" parent="/*"><feature name="CompanyHotUpdate"><param name="android-package" value="com.company.hotupdate.HotUpdate" /></feature></config-file>
+    <source-file src="src/android/HotUpdate.java" target-dir="src/com/company/hotupdate" />
+  </platform>
+  <platform name="ios">
+    <config-file target="config.xml" parent="/*"><feature name="CompanyHotUpdate"><param name="ios-package" value="CompanyHotUpdate" /></feature></config-file>
+    <header-file src="src/ios/CompanyHotUpdate.h" />
+    <source-file src="src/ios/CompanyHotUpdate.m" />
+    <framework src="Security.framework" />
+  </platform>
+</plugin>
