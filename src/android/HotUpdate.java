@@ -4,6 +4,11 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Base64;
 import android.webkit.WebView;
+import android.webkit.WebResourceResponse;
+import org.apache.cordova.CordovaPluginPathHandler;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.util.Collections;
 import org.apache.cordova.CallbackContext;
 import org.apache.cordova.CordovaPlugin;
 import org.json.JSONArray;
@@ -79,7 +84,10 @@ public final class HotUpdate extends CordovaPlugin {
                 for (String k : new String[]{"app", "platform", "version"}) {
                     if (!identity.getString(k).equals(p.getString(k))) throw new Exception("Wrong update target: " + k);
                 }
-                if (integer(p,"format") != 1) throw new Exception("Unsupported format");
+                long format = integer(p, "format");
+
+                if (format != 1 && format != 2)
+                    throw new Exception("Unsupported format");
                 long sequence = integer(p,"sequence"), expires = integer(p,"expires");
                 if (sequence < 1 || sequence > 9007199254740991L || expires <= System.currentTimeMillis()/1000L) throw new Exception("Invalid or expired release");
                 String source = p.getString("source");
@@ -89,6 +97,49 @@ public final class HotUpdate extends CordovaPlugin {
                 String prefix = "v:" + identity.getString("version") + ":";
                 long highest = state.getLong(prefix+"seq", 0);
                 if (sequence < highest || (sequence == highest && !digest.equals(state.getString(prefix+"digest", "")))) throw new Exception("Replay rejected");
+                // Format 2 installs a replacement JavaScript file.
+
+                if (format == 2) {
+
+                    String path = p.getString("path");
+
+                    if (!validReplacementPath(path))
+                        throw new Exception("Invalid replacement path");
+
+                    // Only existing bundled files may be replaced.
+                    try (InputStream original =
+                            context().getAssets().open("www/" + path)) {
+                        // Confirm original exists.
+                    }
+
+                    if (!fromCache) {
+
+                        boolean saved = state.edit()
+                            .putLong(prefix + "seq", sequence)
+                            .putString(prefix + "digest", digest)
+                            .putString(cacheKey, envelope)
+                            .commit();
+
+                        if (!saved)
+                            throw new Exception("Cannot save replacement");
+
+                    }
+
+                    JSONObject out = new JSONObject()
+                        .put("status", "applied")
+                        .put("mode", "file-replacement")
+                        .put("path", path)
+                        .put("sequence", sequence)
+                        .put("cached", fromCache)
+                        .put("restartRequired", !fromCache &&
+                            sequence > highest);
+
+                    busy.set(false);
+                    cb.success(out);
+                    return;
+
+                }
+
                 // Save the accepted sequence before execution, including if the patch throws.
                 if (!state.edit().putLong(prefix+"seq", sequence).putString(prefix+"digest", digest).commit()) throw new Exception("Cannot save release state");
                 final String script = "(function(){try{(function(){\n"+source+"\n}).call(window);return 'HOT_UPDATE_OK';}catch(e){return 'HOT_UPDATE_ERROR:'+String(e);}})()";
@@ -141,4 +192,239 @@ public final class HotUpdate extends CordovaPlugin {
         });
         return true;
     }
+
+    private static final String REPLACEMENT_PREFIX =
+        "__hotupdate__/";
+
+    private boolean validReplacementPath(String path) {
+
+        if (path == null || path.length() > 240)
+            return false;
+
+        if (!path.matches(
+                "[A-Za-z0-9_-][A-Za-z0-9_./-]*\\.js"))
+            return false;
+
+        for (String part : path.split("/", -1)) {
+
+            if (part.isEmpty() ||
+                part.equals(".") ||
+                part.equals(".."))
+                return false;
+
+        }
+
+        if (path.equals("cordova.js") ||
+            path.equals("cordova_plugins.js") ||
+            path.startsWith("plugins/") ||
+            path.startsWith(REPLACEMENT_PREFIX))
+            return false;
+
+        return true;
+
+    }
+
+    private WebResourceResponse javascriptResponse(
+            InputStream input) {
+
+        WebResourceResponse response =
+            new WebResourceResponse(
+                "application/javascript",
+                "UTF-8",
+                input
+            );
+
+        response.setResponseHeaders(
+            Collections.singletonMap(
+                "Cache-Control",
+                "no-store, max-age=0"
+            )
+        );
+
+        return response;
+
+    }
+
+    private WebResourceResponse serveReplacementFile(
+            String requestedPath) {
+
+        if (!requestedPath.startsWith(REPLACEMENT_PREFIX))
+            return null;
+
+        String path = requestedPath.substring(
+            REPLACEMENT_PREFIX.length()
+        );
+
+        if (!validReplacementPath(path)) {
+
+            return javascriptResponse(
+                new ByteArrayInputStream(new byte[0])
+            );
+
+        }
+
+        try {
+
+            JSONObject identity = info();
+
+            SharedPreferences state =
+                context().getSharedPreferences(
+                    "company_hot_update",
+                    Context.MODE_PRIVATE
+                );
+
+            String prefix =
+                "v:" + identity.getString("version") + ":";
+
+            String envelope = state.getString(
+                prefix + "envelope",
+                ""
+            );
+
+            if (!envelope.isEmpty() &&
+                envelope.length() <= 1048576) {
+
+                JSONObject outer = new JSONObject(envelope);
+
+                byte[] payload = Base64.decode(
+                    outer.getString("payload"),
+                    Base64.NO_WRAP
+                );
+
+                byte[] signature = Base64.decode(
+                    outer.getString("signature"),
+                    Base64.NO_WRAP
+                );
+
+                Signature verifier =
+                    Signature.getInstance("SHA256withRSA");
+
+                verifier.initVerify(
+                    KeyFactory.getInstance("RSA")
+                        .generatePublic(
+                            new X509EncodedKeySpec(
+                                Base64.decode(
+                                    PUBLIC_KEY,
+                                    Base64.NO_WRAP
+                                )
+                            )
+                        )
+                );
+
+                verifier.update(payload);
+
+                if (!verifier.verify(signature))
+                    throw new Exception("Invalid cached signature");
+
+                JSONObject p = new JSONObject(
+                    new String(
+                        payload,
+                        StandardCharsets.UTF_8
+                    )
+                );
+
+                if (integer(p, "format") == 2) {
+
+                    for (String k : new String[]{
+                        "app", "platform", "version"
+                    }) {
+
+                        if (!identity.getString(k)
+                                .equals(p.getString(k)))
+                            throw new Exception(
+                                "Wrong cached target"
+                            );
+
+                    }
+
+                    long sequence = integer(p, "sequence");
+
+                    long expires = integer(p, "expires");
+
+                    if (sequence < 1 ||
+                        sequence > 9007199254740991L ||
+                        expires <= System.currentTimeMillis()/1000L)
+                        throw new Exception(
+                            "Invalid or expired replacement"
+                        );
+
+                    String digest = Base64.encodeToString(
+                        MessageDigest.getInstance("SHA-256")
+                            .digest(payload),
+                        Base64.NO_WRAP
+                    );
+
+                    if (sequence != state.getLong(
+                            prefix + "seq", 0) ||
+                        !digest.equals(state.getString(
+                            prefix + "digest", "")))
+                        throw new Exception("Replay rejected");
+
+                    if (path.equals(p.getString("path"))) {
+
+                        byte[] source = p.getString("source")
+                            .getBytes(StandardCharsets.UTF_8);
+
+                        if (source.length < 1 ||
+                            source.length > 262144)
+                            throw new Exception(
+                                "Invalid replacement size"
+                            );
+
+                        android.util.Log.i(
+                            "CompanyHotUpdate",
+                            "Serving replacement: " + path
+                        );
+
+                        return javascriptResponse(
+                            new ByteArrayInputStream(source)
+                        );
+
+                    }
+
+                }
+
+            }
+
+        } catch (Exception e) {
+
+            android.util.Log.w(
+                "CompanyHotUpdate",
+                "Replacement rejected: " + e.getMessage()
+            );
+
+        }
+
+        // No valid replacement: use original bundled file.
+
+        try {
+
+            android.util.Log.i(
+                "CompanyHotUpdate",
+                "Serving original: " + path
+            );
+
+            return javascriptResponse(
+                context().getAssets().open("www/" + path)
+            );
+
+        } catch (Exception e) {
+
+            return javascriptResponse(
+                new ByteArrayInputStream(new byte[0])
+            );
+
+        }
+
+    }
+
+    @Override
+    public CordovaPluginPathHandler getPathHandler() {
+
+        return new CordovaPluginPathHandler(
+            path -> serveReplacementFile(path)
+        );
+
+    }
+
 }
