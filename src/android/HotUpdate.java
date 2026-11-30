@@ -35,11 +35,37 @@ public final class HotUpdate extends CordovaPlugin {
             try { cb.success(info()); } catch (Exception e) { cb.error("Cannot read application identity"); }
             return true;
         }
-        if (!"apply".equals(action)) return false;
+        if (!"apply".equals(action) &&
+            !"applyCached".equals(action)) return false;
         if (!busy.compareAndSet(false, true)) { cb.error("Update in progress"); return true; }
-        final String envelope = args.optString(0, "");
+        final boolean fromCache = "applyCached".equals(action);
+        final String requestedEnvelope = args.optString(0, "");
         cordova.getThreadPool().execute(() -> {
             try {
+                JSONObject currentIdentity = info();
+
+                SharedPreferences cacheState =
+                    context().getSharedPreferences(
+                        "company_hot_update",
+                        Context.MODE_PRIVATE
+                    );
+
+                String cacheKey =
+                    "v:" + currentIdentity.getString("version") + ":envelope";
+
+                final String envelope = fromCache
+                    ? cacheState.getString(cacheKey, "")
+                    : requestedEnvelope;
+
+                if (fromCache && envelope.isEmpty()) {
+                    JSONObject out = new JSONObject()
+                        .put("status", "no-cached-update");
+
+                    busy.set(false);
+                    cb.success(out);
+                    return;
+                }
+
                 if (envelope.length() > 1048576) throw new Exception("Envelope too large");
                 JSONObject outer = new JSONObject(envelope);
                 byte[] payload = Base64.decode(outer.getString("payload"), Base64.NO_WRAP);
@@ -71,7 +97,42 @@ public final class HotUpdate extends CordovaPlugin {
                         if (!(webView.getView() instanceof WebView)) { fail(cb,"Unsupported WebView"); return; }
                         ((WebView)webView.getView()).evaluateJavascript(script, result -> {
                             if (!"\"HOT_UPDATE_OK\"".equals(result)) { fail(cb,"Hotfix execution failed: " + result); return; }
-                            try { JSONObject out = new JSONObject().put("status","applied").put("sequence",sequence); busy.set(false); cb.success(out); }
+                            try {
+
+                                cordova.getThreadPool().execute(() -> {
+
+                                    try {
+
+                                        if (!fromCache) {
+
+                                            boolean saved = state.edit()
+                                                .putString(cacheKey, envelope)
+                                                .commit();
+
+                                            if (!saved) {
+                                                fail(cb, "Cannot save verified update");
+                                                return;
+                                            }
+
+                                        }
+
+                                        JSONObject out = new JSONObject()
+                                            .put("status", "applied")
+                                            .put("sequence", sequence)
+                                            .put("cached", fromCache);
+
+                                        busy.set(false);
+                                        cb.success(out);
+
+                                    } catch (Exception e) {
+
+                                        fail(cb, "Cannot save or return update result");
+
+                                    }
+
+                                });
+
+                            }
                             catch (Exception e) { fail(cb,"Cannot return result"); }
                         });
                     } catch (Exception e) { fail(cb,"Cannot execute hotfix"); }
