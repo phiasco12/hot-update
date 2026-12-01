@@ -123,6 +123,7 @@ public final class HotUpdate extends CordovaPlugin {
                         .put("sequence",sequence).put("cached",fromCache).put("restartRequired",!fromCache && (changed || (files.size()>0 && launchExpiry==0)))
                         .put("fileCount",files.size()).put("downloadedFiles",stats[0]).put("downloadedBytes",stats[1]).put("reusedFiles",stats[2]);
                     setProgress("complete",files.size(),files.size(),stats[1]);
+                    if (!fromCache) onlineManifestApplied = true;
                     busy.set(false); cb.success(out); return;
                 }
                 if (format == 2 || format == 3) {
@@ -340,6 +341,76 @@ public final class HotUpdate extends CordovaPlugin {
         return result;
     }
 
+    // Optional native recovery check: it can receive a manually published
+    // signed release even when the application HTML/JS cannot start Cordova JS.
+    // It never selects an old release or rolls back automatically.
+    private volatile boolean onlineManifestApplied = false;
+    private volatile boolean destroyed = false;
+    private final android.os.Handler recoveryHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable recoveryTask = () -> {
+        if (!destroyed && !onlineManifestApplied && !busy.get()) {
+            cordova.getThreadPool().execute(() -> nativeRecoveryCheck());
+        }
+    };
+    @Override protected void pluginInitialize() {
+        super.pluginInitialize();
+        if (!preferences.getString("HotUpdateRecoveryEndpoint", "").trim().isEmpty()) {
+            recoveryHandler.postDelayed(recoveryTask, 25000L);
+        }
+    }
+    @Override public void onDestroy() {
+        destroyed = true;
+        recoveryHandler.removeCallbacks(recoveryTask);
+        super.onDestroy();
+    }
+    private void nativeRecoveryCheck() {
+        javax.net.ssl.HttpsURLConnection conn = null;
+        try {
+            if (destroyed || onlineManifestApplied || busy.get()) return;
+            String configured = preferences.getString("HotUpdateRecoveryEndpoint", "").trim();
+            java.net.URI uri = new java.net.URI(configured);
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null ||
+                uri.getRawUserInfo() != null || uri.getRawFragment() != null || uri.getRawQuery() != null)
+                throw new Exception("Invalid recovery endpoint");
+            JSONObject id = info();
+            String endpoint = android.net.Uri.parse(configured).buildUpon()
+                .appendQueryParameter("app", id.getString("app"))
+                .appendQueryParameter("platform", "android")
+                .appendQueryParameter("version", id.getString("version")).build().toString();
+            conn = (javax.net.ssl.HttpsURLConnection) new java.net.URL(endpoint).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(10000); conn.setReadTimeout(10000); conn.setUseCaches(false);
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            int status = conn.getResponseCode();
+            if (status == 204) return;
+            if (status != 200) throw new Exception("Recovery HTTP " + status);
+            long deadline = android.os.SystemClock.elapsedRealtime() + 20000L;
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            try (InputStream in = conn.getInputStream()) {
+                byte[] buffer = new byte[16384]; int n;
+                while ((n = in.read(buffer)) != -1) {
+                    if (android.os.SystemClock.elapsedRealtime() > deadline || out.size() + n > 1048576)
+                        throw new Exception("Recovery manifest limit exceeded");
+                    out.write(buffer, 0, n);
+                }
+            }
+            String envelope = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            // Recovery is restricted to format 4. The existing native apply
+            // method still verifies signature, target, expiry, replay and blobs.
+            JSONObject outer = new JSONObject(envelope);
+            JSONObject candidate = new JSONObject(new String(Base64.decode(outer.getString("payload"), Base64.NO_WRAP), StandardCharsets.UTF_8));
+            if (integer(candidate,"format") != 4) return;
+            if (destroyed || onlineManifestApplied || busy.get()) return;
+            execute("apply", new JSONArray().put(envelope).put(endpoint), new CallbackContext("native-recovery", webView) {
+                @Override public void sendPluginResult(org.apache.cordova.PluginResult result) {
+                    android.util.Log.i("CompanyHotUpdate", "Native recovery result: " + result.getStatus());
+                }
+            });
+        } catch (Exception e) {
+            android.util.Log.w("CompanyHotUpdate", "Native recovery check: " + e.getMessage());
+        } finally { if (conn != null) conn.disconnect(); }
+    }
+
     private static final String REPLACEMENT_PREFIX = "__hotupdate__/";
     private java.util.Map<String, byte[]> launchFiles;
     private long launchExpiry;
@@ -442,19 +513,26 @@ public final class HotUpdate extends CordovaPlugin {
         return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
     }
     private synchronized WebResourceResponse serveReplacementFile(String requestedPath) {
-        if (!requestedPath.startsWith(REPLACEMENT_PREFIX)) return null;
-        String path = requestedPath.substring(REPLACEMENT_PREFIX.length());
-        if (!validReplacementPath(path)) return missing();
+        if (requestedPath == null) return null;
+        boolean legacy = requestedPath.startsWith(REPLACEMENT_PREFIX);
+        String path = legacy ? requestedPath.substring(REPLACEMENT_PREFIX.length()) : requestedPath;
+        if (!legacy && path.isEmpty()) path = "index.html";
+        if (!validReplacementPath(path)) return legacy ? missing() : null;
+        // All requests in this WebView use the same verified launch snapshot.
+        // Expiry is checked when the snapshot is loaded, not between resources.
         loadLaunchFiles();
-        byte[] bytes = launchExpiry > System.currentTimeMillis()/1000L ? launchFiles.get(path) : null;
+        byte[] bytes = launchFiles.get(path);
         if (bytes != null) return response(path, new ByteArrayInputStream(bytes));
-        java.io.File blob = launchExpiry > System.currentTimeMillis()/1000L ? launchBlobs.get(path) : null;
+        java.io.File blob = launchBlobs.get(path);
         if (blob != null) {
             try { return response(path, new java.io.FileInputStream(blob)); }
             catch (Exception e) { return missing(); }
         }
+        // Do not let a previously cached bundled response mask a later update.
+        // Only handle supported files that actually exist in the APK.
+        // Return null for other paths so Cordova/other plugins retain control.
         try { return response(path, context().getAssets().open("www/" + path)); }
-        catch (Exception e) { return missing(); }
+        catch (Exception e) { return legacy ? missing() : null; }
     }
     @Override public CordovaPluginPathHandler getPathHandler() {
         return new CordovaPluginPathHandler(path -> serveReplacementFile(path));
