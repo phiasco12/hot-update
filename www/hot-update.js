@@ -39,6 +39,8 @@ exports.checkAndApply = async function(endpoint) {
         var url = new URL(endpoint);
         if (url.protocol !== 'https:' || url.username || url.password) throw new Error('HTTPS endpoint required');
         info = await exports.getInfo();
+        url.hash = '';
+        url.searchParams.delete('blob');
         url.searchParams.set('app', info.app);
         url.searchParams.set('platform', info.platform);
         url.searchParams.set('version', info.version);
@@ -81,7 +83,7 @@ exports.checkAndApply = async function(endpoint) {
 
         clearTimeout(timer);
 
-        var result = await native('apply', [parts.join('')]);
+        var result = await native('apply', [parts.join(''), url.toString()]);
         applied = result.status === 'applied';
         return result;
     } catch (error) {
