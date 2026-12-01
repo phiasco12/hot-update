@@ -71,7 +71,7 @@ public final class HotUpdate extends CordovaPlugin {
                     return;
                 }
 
-                if (envelope.length() > 1048576) throw new Exception("Envelope too large");
+                if (envelope.length() > 16777216) throw new Exception("Envelope too large");
                 JSONObject outer = new JSONObject(envelope);
                 byte[] payload = Base64.decode(outer.getString("payload"), Base64.NO_WRAP);
                 byte[] signature = Base64.decode(outer.getString("signature"), Base64.NO_WRAP);
@@ -207,7 +207,7 @@ public final class HotUpdate extends CordovaPlugin {
             !path.startsWith("plugins/") && !path.startsWith(REPLACEMENT_PREFIX);
     }
     private void addFile(java.util.Map<String, byte[]> files, String path, byte[] data) throws Exception {
-        if (!validReplacementPath(path) || data.length < 1 || data.length > 262144 || files.containsKey(path))
+        if (!validReplacementPath(path) || data.length < 1 || data.length > 2097152 || files.containsKey(path))
             throw new Exception("Invalid replacement file: " + path);
         try (InputStream original = context().getAssets().open("www/" + path)) { }
         files.put(path, data);
@@ -221,7 +221,7 @@ public final class HotUpdate extends CordovaPlugin {
             addFile(files, path, p.getString("source").getBytes(StandardCharsets.UTF_8));
         } else if (format == 3) {
             JSONArray entries = p.getJSONArray("files");
-            if (entries.length() < 1 || entries.length() > 100) throw new Exception("Invalid file count");
+            if (entries.length() > 100) throw new Exception("Invalid file count");
             for (int i = 0; i < entries.length(); i++) {
                 JSONObject entry = entries.getJSONObject(i);
                 addFile(files, entry.getString("path"), Base64.decode(entry.getString("data"), Base64.NO_WRAP));
@@ -240,7 +240,7 @@ public final class HotUpdate extends CordovaPlugin {
             Object cached = state.get(prefix + "envelope");
             if (!(cached instanceof String)) return;
             String envelope = (String) cached;
-            if (envelope.length() > 1048576 || envelope.isEmpty()) return;
+            if (envelope.length() > 16777216 || envelope.isEmpty()) return;
             JSONObject outer = new JSONObject(envelope);
             byte[] payload = Base64.decode(outer.getString("payload"), Base64.NO_WRAP);
             byte[] signature = Base64.decode(outer.getString("signature"), Base64.NO_WRAP);

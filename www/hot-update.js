@@ -73,7 +73,7 @@ exports.checkAndApply = async function(endpoint) {
             var chunk = await reader.read();
             if (chunk.done) break;
             length += chunk.value.byteLength;
-            if (length > 1048576) { await reader.cancel(); throw new Error('Update envelope too large'); }
+            if (length > (info.platform === "android" ? 16777216 : 1048576)) { await reader.cancel(); throw new Error('Update envelope too large'); }
             parts.push(decoder.decode(chunk.value, {stream:true}));
         }
         parts.push(decoder.decode());
