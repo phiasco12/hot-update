@@ -28,7 +28,28 @@ async function applyCachedUpdate(info, reason) {
     return null;
 
 }
-exports.checkAndApply = async function(endpoint) {
+
+// Optional callbacks; exceptions in the host UI must not affect installation.
+function notify(options, name, value) {
+    if (!options || typeof options[name] !== 'function') return;
+    try { var r = options[name](value); if (r && typeof r.catch === 'function') r.catch(function(){}); } catch (_) {}
+}
+exports.getProgress = function() { return native('getProgress'); };
+async function applyWithProgress(args, options, info) {
+    var interval, polling = false, finished = false;
+    if (info.platform === 'android' && options && typeof options.onProgress === 'function') {
+        notify(options,'onProgress',{phase:'starting',processedFiles:0,totalFiles:0,downloadedBytes:0});
+        interval = setInterval(async function() {
+            if (polling || finished) return;
+            polling = true;
+            try { var p = await exports.getProgress(); if (!finished) notify(options,'onProgress',p); } catch (_) {} finally { polling = false; }
+        }, 500);
+    }
+    try { return await native('apply',args); }
+    finally { finished = true; if (interval) clearInterval(interval); }
+}
+
+exports.checkAndApply = async function(endpoint, options) {
     if (busy) throw new Error('Update check already in progress');
     if (applied) return {status: 'already-applied'};
     busy = true;
@@ -83,7 +104,7 @@ exports.checkAndApply = async function(endpoint) {
 
         clearTimeout(timer);
 
-        var result = await native('apply', [parts.join(''), url.toString()]);
+        var result = await applyWithProgress([parts.join(''), url.toString()], options, info);
         applied = result.status === 'applied';
         return result;
     } catch (error) {
@@ -110,5 +131,21 @@ exports.checkAndApply = async function(endpoint) {
         clearTimeout(timer);
         busy = false;
 
+    }
+};
+
+var originalCheckAndApply = exports.checkAndApply;
+exports.checkAndApply = async function(endpoint, options) {
+    var identity;
+    if (options && typeof options.onReport === 'function') { try { identity = await exports.getInfo(); } catch (_) {} }
+    try {
+        var result = await originalCheckAndApply(endpoint, options);
+        notify(options,'onProgress',{phase:'finished',result:result});
+        notify(options,'onReport',{app:identity && identity.app,platform:identity && identity.platform,version:identity && identity.version,status:result.status,sequence:result.sequence,mode:result.mode,cached:result.cached,restartRequired:result.restartRequired,downloadedFiles:result.downloadedFiles,downloadedBytes:result.downloadedBytes,reusedFiles:result.reusedFiles});
+        return result;
+    } catch (error) {
+        notify(options,'onProgress',{phase:'failed'});
+        notify(options,'onReport',{app:identity && identity.app,platform:identity && identity.platform,version:identity && identity.version,status:'failed'});
+        throw error;
     }
 };
