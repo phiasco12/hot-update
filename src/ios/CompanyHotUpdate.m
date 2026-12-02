@@ -211,10 +211,6 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
 @property(nonatomic,copy) NSString *host;
 @property(nonatomic,copy) NSString *startPage;
 @property(nonatomic,copy) NSString *startupError;
-// HU_IOS_ACTIVATION_FIX_111
-@property(nonatomic,copy) NSString *activationError;
-@property(nonatomic,strong) NSNumber *launchSequence;
-@property(nonatomic) NSUInteger servedUpdatedFiles;
 @property(nonatomic) BOOL busy;
 @property(nonatomic) BOOL staged;
 @property(nonatomic) BOOL declined;
@@ -292,10 +288,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
                 NSMutableDictionary *snapshot=[NSMutableDictionary dictionary];
                 for(NSDictionary *e in p[@"files"]){ @autoreleasepool { HURequire([self validBlob:e],@"Missing or corrupted cached file"); snapshot[e[@"path"]]=e; } }
                 self.launch=[snapshot copy];
-                self.launchSequence=p[@"sequence"];
-                NSLog(@"[HotUpdate] Activated cached release %@ (%lu files)",self.launchSequence,(unsigned long)self.launch.count);
-            } @catch(NSException *e){ self.activationError=e.reason ?: @"Cached release validation failed";
-                NSLog(@"[HotUpdate] Cached release rejected: %@",self.activationError); }
+            } @catch(NSException *e){ NSLog(@"[HotUpdate] Cached release rejected: %@",e.reason); }
         }
         // Optional native recovery when a customer configures a recovery URL.
         NSString *recovery=[settings cordovaSettingForKey:@"HotUpdateRecoveryEndpoint"];
@@ -313,18 +306,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     CDVPluginResult *r=error ? [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsString:error] : [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:result];
     [self.commandDelegate sendPluginResult:r callbackId:command.callbackId];
 }
-- (void)getInfo:(CDVInvokedUrlCommand *)command {
-    if(self.startupError){[self send:command result:nil error:self.startupError];return;}
-    NSMutableDictionary *info=[self.identity mutableCopy];
-    info[@"iosActivationRevision"]=@1;
-    info[@"storedSequence"]=self.state[@"sequence"] ?: @0;
-    info[@"activeSequence"]=self.launchSequence ?: @0;
-    info[@"activeFiles"]=@(self.launch.count);
-    info[@"servedUpdatedFiles"]=@(self.servedUpdatedFiles);
-    info[@"restartPending"]=self.staged ? @YES : @NO;
-    if(self.activationError)info[@"activationError"]=self.activationError;
-    [self send:command result:info error:nil];
-}
+- (void)getInfo:(CDVInvokedUrlCommand *)command { [self send:command result:self.identity error:self.startupError]; }
 - (void)getProgress:(CDVInvokedUrlCommand *)command { [self send:command result:self.progress error:nil]; }
 - (void)check:(CDVInvokedUrlCommand *)command { [self begin:[command argumentAtIndex:0] command:command]; }
 - (void)begin:(id)endpoint command:(CDVInvokedUrlCommand *)command {
@@ -396,18 +378,6 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     NSUInteger used=0; for(NSURL *u in items){if(![keep containsObject:u.lastPathComponent])HURequire([fm removeItemAtURL:u error:NULL],@"Cannot clean unused cache");else{NSNumber *n=nil;HURequire([u getResourceValue:&n forKey:NSURLFileSizeKey error:NULL],@"Cannot inspect cache size");HURequire(n.unsignedLongLongValue<=HUCacheMax-used,@"Cache size exceeded");used+=n.unsignedIntegerValue;}}
     NSMutableSet *seen=[NSMutableSet set]; for(NSDictionary *e in incoming[@"files"]){if([seen containsObject:e[@"sha256"]])continue;[seen addObject:e[@"sha256"]];if(![self validBlob:e]){NSUInteger size=[e[@"size"] unsignedIntegerValue];HURequire(size<=HUCacheMax-used,@"Cache limit reached; current release retained");used+=size;}}
 }
-// Remove only WebKit HTTP/resource caches. Never remove cookies, localStorage,
-// IndexedDB, credentials or other website data. Wait before committing a release.
-- (void)clearWebResourceCaches {
-    dispatch_semaphore_t done=dispatch_semaphore_create(0);
-    HUMain(^{
-        WKWebView *view=(WKWebView *)self.webView;
-        if(![view isKindOfClass:WKWebView.class]){dispatch_semaphore_signal(done);return;}
-        NSSet *types=[NSSet setWithObjects:WKWebsiteDataTypeDiskCache,WKWebsiteDataTypeMemoryCache,nil];
-        [view.configuration.websiteDataStore removeDataOfTypes:types modifiedSince:[NSDate distantPast] completionHandler:^{dispatch_semaphore_signal(done);}];
-    });
-    HURequire(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC))==0,@"Web resource cache cleanup timed out; retry update");
-}
 - (NSDictionary *)install:(NSString *)endpoint {
     [self active]; NSURLComponents *u=[self endpoint:endpoint];
     NSData *envelope=HURequest(u.URL,HUEnvelopeMax,YES,nil);
@@ -417,8 +387,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     HURequire(seq>=old && (seq!=old || [digest isEqual:self.state[@"digest"]]),@"Replay or conflicting release rejected");
     NSArray *files=p[@"files"]; NSMutableDictionary *unique=[NSMutableDictionary dictionary]; NSUInteger total=0;
     for(NSDictionary *e in files)if(!unique[e[@"sha256"]]){unique[e[@"sha256"]]=e;if(![self validBlob:e])total+=[e[@"size"] unsignedIntegerValue];}
-    BOOL changed=seq!=old || ![digest isEqual:self.state[@"digest"]]; BOOL repair=!changed && (total>0 || self.launch.count!=files.count || ![self.launchSequence isEqual:@(seq)]);
-    if(!changed && !repair){return @{@"status":@"already-applied",@"sequence":@(seq),@"restartRequired":@NO,@"fileCount":@(files.count),@"cached":@YES};}
+    BOOL changed=seq!=old || ![digest isEqual:self.state[@"digest"]]; BOOL repair=!changed && (total>0 || self.launch.count!=files.count);
     if((changed || repair) && ![self confirm:total repair:repair]){HUMain(^{self.declined=YES;});return @{@"status":@"deferred",@"sequence":@(seq),@"restartRequired":@NO};}
     [self active]; if(changed || repair)[self showProgress];
     [self reserve:p]; NSUInteger bytes=0,downloaded=0,reused=0,processed=0; NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+300;
@@ -436,16 +405,13 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     [self active]; HURequire(HUInt(p[@"expires"])>HUNow() && NSProcessInfo.processInfo.systemUptime<deadline,@"Release expired or deadline exceeded");
     // Recheck every signed file before the single atomic state commit.
     for(NSDictionary *e in files){@autoreleasepool{HURequire([self validBlob:e],@"Verified file no longer available");}}
-    [self clearWebResourceCaches];
-    [self active];
-    HURequire(HUInt(p[@"expires"])>HUNow() && NSProcessInfo.processInfo.systemUptime<deadline,@"Release expired or deadline exceeded");
     NSDictionary *next=@{@"sequence":@(seq),@"digest":digest,@"envelope":[envelope base64EncodedStringWithOptions:0]};
     NSData *state=[NSJSONSerialization dataWithJSONObject:next options:0 error:NULL];
     HURequire(state && [state writeToURL:[self.directory URLByAppendingPathComponent:@"state.json"] options:NSDataWritingAtomic error:NULL],@"Cannot commit release");
     self.state=next;
     [self updateProgress:@"complete" files:files.count count:files.count bytes:bytes total:total];
     if(changed || repair)HUMain(^{self.staged=YES;[self finishUI:YES];});
-    return @{@"status":@"applied",@"mode":@"manifest-replacement",@"sequence":@(seq),@"cached":@NO,@"restartRequired":((changed||repair)?@YES:@NO),@"fileCount":@(files.count),@"downloadedFiles":@(downloaded),@"downloadedBytes":@(bytes),@"reusedFiles":@(reused)};
+    return @{@"status":@"applied",@"mode":@"manifest-replacement",@"sequence":@(seq),@"cached":@NO,@"restartRequired":@(changed||repair),@"fileCount":@(files.count),@"downloadedFiles":@(downloaded),@"downloadedBytes":@(bytes),@"reusedFiles":@(reused)};
 }
 // Cordova 8's supported scheme interception preserves the existing origin,
 // native bridge and original relative paths. The immutable launch map is never
@@ -481,15 +447,11 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
             else{
                 NSUInteger length=code==416?0:(data.length?end-start+1:0);
                 NSMutableDictionary *headers=[@{@"Content-Type":HUMime(path),@"Cache-Control":@"no-store, no-cache, must-revalidate",@"Content-Length":[NSString stringWithFormat:@"%lu",(unsigned long)length],@"Accept-Ranges":@"bytes"} mutableCopy];
-                if(entry){headers[@"X-HotUpdate-Sequence"]=[self.launchSequence stringValue] ?: @"0";}
                 if(code==206)headers[@"Content-Range"]=[NSString stringWithFormat:@"bytes %lu-%lu/%lu",(unsigned long)start,(unsigned long)end,(unsigned long)data.length];
                 if(code==416)headers[@"Content-Range"]=[NSString stringWithFormat:@"bytes */%lu",(unsigned long)data.length];
                 [task didReceiveResponse:[[NSHTTPURLResponse alloc] initWithURL:url statusCode:code HTTPVersion:@"HTTP/1.1" headerFields:headers]];
                 if(length && [self.tasks objectForKey:task]==token)[task didReceiveData:start==0 && length==data.length?data:[data subdataWithRange:NSMakeRange(start,length)]];
-                if([self.tasks objectForKey:task]==token){
-                    if(entry && code!=416)self.servedUpdatedFiles++;
-                    [task didFinish];
-                }
+                if([self.tasks objectForKey:task]==token)[task didFinish];
             }
             [self.tasks removeObjectForKey:task];
         });
