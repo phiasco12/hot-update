@@ -211,6 +211,10 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
 @property(nonatomic,copy) NSString *host;
 @property(nonatomic,copy) NSString *startPage;
 @property(nonatomic,copy) NSString *startupError;
+@property(nonatomic,copy) NSString *activationError;
+@property(nonatomic,strong) NSNumber *launchSequence;
+@property(nonatomic,strong) NSMutableSet<NSString *> *servedPaths;
+@property(nonatomic) NSUInteger interceptedRequests;
 @property(nonatomic) BOOL busy;
 @property(nonatomic) BOOL staged;
 @property(nonatomic) BOOL declined;
@@ -252,7 +256,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     return data && data.length==[e[@"size"] unsignedLongLongValue] && [HUHash(data) isEqual:e[@"sha256"]];
 }
 - (void)pluginInitialize {
-    [super pluginInitialize]; self.launch=@{}; self.state=@{}; self.progress=@{@"phase":@"idle",@"percent":@0}; self.tasks=[NSMapTable strongToStrongObjectsMapTable];
+    [super pluginInitialize]; self.launch=@{}; self.state=@{}; self.progress=@{@"phase":@"idle",@"percent":@0}; self.tasks=[NSMapTable strongToStrongObjectsMapTable]; self.servedPaths=[NSMutableSet set];
     @try {
         // Settings are read from Cordova's bundled native configuration, not JavaScript.
         CDVSettingsDictionary *settings=self.commandDelegate.settings;
@@ -287,8 +291,9 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
                 HURequire([digest isEqual:self.state[@"digest"]] && HUInt(p[@"sequence"])==HUInt(self.state[@"sequence"]),@"Cached replay state mismatch");
                 NSMutableDictionary *snapshot=[NSMutableDictionary dictionary];
                 for(NSDictionary *e in p[@"files"]){ @autoreleasepool { HURequire([self validBlob:e],@"Missing or corrupted cached file"); snapshot[e[@"path"]]=e; } }
-                self.launch=[snapshot copy];
-            } @catch(NSException *e){ NSLog(@"[HotUpdate] Cached release rejected: %@",e.reason); }
+                self.launch=[snapshot copy]; self.launchSequence=p[@"sequence"];
+                NSLog(@"[HotUpdate] Cold-start verified release %@ with %lu files", self.launchSequence,(unsigned long)self.launch.count);
+            } @catch(NSException *e){ self.activationError=e.reason ?: @"Cached release rejected"; NSLog(@"[HotUpdate] Cached release rejected: %@",self.activationError); }
         }
         // Optional native recovery when a customer configures a recovery URL.
         NSString *recovery=[settings cordovaSettingForKey:@"HotUpdateRecoveryEndpoint"];
@@ -306,13 +311,26 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     CDVPluginResult *r=error ? [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsString:error] : [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:result];
     [self.commandDelegate sendPluginResult:r callbackId:command.callbackId];
 }
-- (void)getInfo:(CDVInvokedUrlCommand *)command { [self send:command result:self.identity error:self.startupError]; }
+- (NSDictionary *)activationInfo {
+    NSMutableDictionary *info=[@{@"iosRevision":@112,@"storedSequence":self.state[@"sequence"] ?: @0,
+        @"activeSequence":self.launchSequence ?: @0,@"activeFiles":@(self.launch.count),
+        @"servedUpdatedFiles":@(self.servedPaths.count),@"interceptedRequests":@(self.interceptedRequests),
+        @"servedPaths":[self.servedPaths.allObjects sortedArrayUsingSelector:@selector(compare:)],
+        @"restartPending":self.staged ? @YES : @NO} mutableCopy];
+    if(self.activationError)info[@"activationError"]=self.activationError;
+    return info;
+}
+- (void)getInfo:(CDVInvokedUrlCommand *)command {
+    if(self.startupError){[self send:command result:nil error:self.startupError];return;}
+    NSMutableDictionary *info=[self.identity mutableCopy];[info addEntriesFromDictionary:[self activationInfo]];
+    [self send:command result:info error:nil];
+}
 - (void)getProgress:(CDVInvokedUrlCommand *)command { [self send:command result:self.progress error:nil]; }
 - (void)check:(CDVInvokedUrlCommand *)command { [self begin:[command argumentAtIndex:0] command:command]; }
 - (void)begin:(id)endpoint command:(CDVInvokedUrlCommand *)command {
     if(self.startupError || self.disposed){[self send:command result:nil error:self.startupError ?: @"Plugin disposed"];return;}
     if(self.busy){[self send:command result:nil error:@"Update in progress"];return;}
-    if(self.staged){[self send:command result:@{@"status":@"already-applied",@"restartRequired":@YES} error:nil];return;}
+    if(self.staged){[self send:command result:@{@"status":@"already-applied",@"restartRequired":@YES,@"activation":[self activationInfo]} error:nil];return;}
     if(![endpoint isKindOfClass:NSString.class]){[self send:command result:nil error:@"HTTPS endpoint required"];return;}
     self.busy=YES; self.checked=YES;
     [self.commandDelegate runInBackground:^{
@@ -322,7 +340,9 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
         dispatch_async(dispatch_get_main_queue(),^{
             self.busy=NO;
             if(error){self.progress=@{@"phase":@"failed",@"percent":@0};if(self.panel)[self finishUI:NO];}
-            [self send:command result:out error:error];
+            NSMutableDictionary *details=[out mutableCopy];
+            if(details)details[@"activation"]=[self activationInfo];
+            [self send:command result:details error:error];
         });
     }];
 }
@@ -387,7 +407,8 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     HURequire(seq>=old && (seq!=old || [digest isEqual:self.state[@"digest"]]),@"Replay or conflicting release rejected");
     NSArray *files=p[@"files"]; NSMutableDictionary *unique=[NSMutableDictionary dictionary]; NSUInteger total=0;
     for(NSDictionary *e in files)if(!unique[e[@"sha256"]]){unique[e[@"sha256"]]=e;if(![self validBlob:e])total+=[e[@"size"] unsignedIntegerValue];}
-    BOOL changed=seq!=old || ![digest isEqual:self.state[@"digest"]]; BOOL repair=!changed && (total>0 || self.launch.count!=files.count);
+    BOOL changed=seq!=old || ![digest isEqual:self.state[@"digest"]]; BOOL repair=!changed && (total>0 || self.launch.count!=files.count || ![self.launchSequence isEqual:@(seq)]);
+    if(!changed && !repair)return @{@"status":@"already-applied",@"sequence":@(seq),@"restartRequired":@NO,@"cached":@YES,@"fileCount":@(files.count)};
     if((changed || repair) && ![self confirm:total repair:repair]){HUMain(^{self.declined=YES;});return @{@"status":@"deferred",@"sequence":@(seq),@"restartRequired":@NO};}
     [self active]; if(changed || repair)[self showProgress];
     [self reserve:p]; NSUInteger bytes=0,downloaded=0,reused=0,processed=0; NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+300;
@@ -411,7 +432,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     self.state=next;
     [self updateProgress:@"complete" files:files.count count:files.count bytes:bytes total:total];
     if(changed || repair)HUMain(^{self.staged=YES;[self finishUI:YES];});
-    return @{@"status":@"applied",@"mode":@"manifest-replacement",@"sequence":@(seq),@"cached":@NO,@"restartRequired":@(changed||repair),@"fileCount":@(files.count),@"downloadedFiles":@(downloaded),@"downloadedBytes":@(bytes),@"reusedFiles":@(reused)};
+    return @{@"status":@"applied",@"mode":@"manifest-replacement",@"sequence":@(seq),@"cached":@NO,@"restartRequired":((changed||repair)?@YES:@NO),@"fileCount":@(files.count),@"downloadedFiles":@(downloaded),@"downloadedBytes":@(bytes),@"reusedFiles":@(reused)};
 }
 // Cordova 8's supported scheme interception preserves the existing origin,
 // native bridge and original relative paths. The immutable launch map is never
@@ -419,13 +440,12 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
 - (BOOL)overrideSchemeTask:(id<WKURLSchemeTask>)task {
     NSURLRequest *req=task.request;NSURL *url=req.URL;
     if(self.startupError || ![url.scheme.lowercaseString isEqual:self.scheme.lowercaseString] || ![url.host.lowercaseString isEqual:self.host] || url.port || url.user || url.password || ![req.HTTPMethod isEqual:@"GET"])return NO;
-    NSString *path=url.path ?: @"";if([path hasPrefix:@"/"])path=[path substringFromIndex:1]; if(!path.length)path=self.startPage;
+    NSString *path=url.path ?: @"";if([path hasPrefix:@"/"])path=[path substringFromIndex:1]; if(!path.length || !path.pathExtension.length)path=self.startPage;
     if(!HUPath(path))return NO;
     NSDictionary *entry=self.launch[path];
-    // For supported original assets, also bypass stale WebKit disk caches.
-    // Non-HotUpdate assets and plugin-specific routes remain with Cordova.
-    NSURL *file=entry ? [self blob:entry[@"sha256"]] : [self.bundleWWW URLByAppendingPathComponent:path];
-    NSNumber *regular=nil,*originalSize=nil;if(!entry && (![file getResourceValue:&regular forKey:NSURLIsRegularFileKey error:NULL] || !regular.boolValue || ![file getResourceValue:&originalSize forKey:NSURLFileSizeKey error:NULL] || originalSize.unsignedLongLongValue>HUBlobMax))return NO;
+    if(!entry)return NO;
+    self.interceptedRequests++;
+    NSURL *file=[self blob:entry[@"sha256"]];
     NSObject *token=[NSObject new];[self.tasks setObject:token forKey:task];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         NSData *data=HUFile(file,HUBlobMax);
@@ -447,11 +467,15 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
             else{
                 NSUInteger length=code==416?0:(data.length?end-start+1:0);
                 NSMutableDictionary *headers=[@{@"Content-Type":HUMime(path),@"Cache-Control":@"no-store, no-cache, must-revalidate",@"Content-Length":[NSString stringWithFormat:@"%lu",(unsigned long)length],@"Accept-Ranges":@"bytes"} mutableCopy];
+                headers[@"X-HotUpdate-Sequence"]=[self.launchSequence stringValue] ?: @"0";
                 if(code==206)headers[@"Content-Range"]=[NSString stringWithFormat:@"bytes %lu-%lu/%lu",(unsigned long)start,(unsigned long)end,(unsigned long)data.length];
                 if(code==416)headers[@"Content-Range"]=[NSString stringWithFormat:@"bytes */%lu",(unsigned long)data.length];
                 [task didReceiveResponse:[[NSHTTPURLResponse alloc] initWithURL:url statusCode:code HTTPVersion:@"HTTP/1.1" headerFields:headers]];
                 if(length && [self.tasks objectForKey:task]==token)[task didReceiveData:start==0 && length==data.length?data:[data subdataWithRange:NSMakeRange(start,length)]];
-                if([self.tasks objectForKey:task]==token)[task didFinish];
+                if([self.tasks objectForKey:task]==token){
+                    if(code!=416){[self.servedPaths addObject:path];NSLog(@"[HotUpdate] Served %@ from sequence %@",path,self.launchSequence);}
+                    [task didFinish];
+                }
             }
             [self.tasks removeObjectForKey:task];
         });
