@@ -21,13 +21,66 @@ import java.security.spec.X509EncodedKeySpec;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class HotUpdate extends CordovaPlugin {
-    private static final String PUBLIC_KEY = "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAwaIhRorF37zV00cNScuw3DC3NUNklT4CIExVg755r5+E2gv1SXkCJVa7wrKcsRNzqGhpsGqCOfHd1GbVp5CGAe6zifD6+c6pqcUpcf1uvF7KnaZ8DPbIYgbUtXacq7nOocBDQXGODhoAcqrX+WfvxHmYl6furCTkCAAmz/9yYJAK3yBUeVnm7cug8K2cppJHBjUmmvgxBdPylb3+ja1My28yd9PO7yRj1RNOil4lrZhBmAjVF157JzsP3upHZt+jFxBXkvWuul93V/bM2AYz0hQaISi9+5g7RgywPmV4J0CEyclNwBviK/TnM1HBdkppw46RvaZE6Ph1/+tWXs10MePWbE67rT4D1z6OjkoVhK8/V93UZKPWtodYAQis+4SKMTq7zCR+LGZt3hV2kpwS6zy5zkGMOr3HRzco7qWQcqu2H9IIka6tWOiUkRI0AnpDNRFEXb/sn+sMptem6/v1YCIQQjCFd6Xo7f97zvopVYEVPs9uIjvX6u6h/s8k2yGXAgMBAAE=";
+    private static final String PLATFORM_ROOT_PUBLIC_KEY = "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAsKjLKxFnpwTKs/q2BjMM7vDX13mXF2hpKgG0T2sl41NdSOp7jX26Un84NOhQD11K3P6QtvfPtAnqP4e+ne+GEwu0F0oeAwSwaRiLEaOOjs4s3+G/540pFMfd45PIiZk6Ns5BPMOMUWrGueC4012RxfH328pvKEbny+anxwaHPdYMvGDipKH+9CuJwyA0MgdLlt0L8UwJEu7ABVs/yDLEvlU/wb6s6ucfVYbm+KPjfv4b9hmw9Wuq7nIg0N1Cz1HjijSpUCvI97jqAUTrlno6srFYR9eTl/UFubsIshlq07GRSvYfn2dirmdmE0adUfZG3AteOwbs4gGhHA1PtJoLhTPmy1nAzIghbe8ABUnnVKlJcQ8UFhtaQ6D5TWTSkHUGvUBOAL2hNfwhvzh4TIgq3x+ZFbBtx6pHU2rwj3W22IJBfb055AnAb3Kiim9UiD3MmPc8iL0ZCL3LxCNAdEzv8gJj5ECZ4El32whiIWhg6QvNM/CrKI0BLQDRGEKNwDmvAgMBAAE=";
+
+    // The binding is a public identifier pinned by the native build, not a secret
+    // supplied by downloaded JavaScript. A missing binding fails closed.
+    private String nativeAppBinding;
+    private synchronized String appBinding() throws Exception {
+        if (nativeAppBinding != null) return nativeAppBinding;
+        // Parse the APK's compiled config.xml independently of runtime options
+        // and intent extras; updated web assets cannot replace this resource.
+        org.apache.cordova.ConfigXmlParser parser = new org.apache.cordova.ConfigXmlParser();
+        parser.parse(cordova.getActivity());
+        String key=parser.getPreferences().getString("HotUpdateAppKey", "").trim();
+        if (!key.matches("hu_[0-9a-f]{32}")) throw new Exception("HotUpdateAppKey is missing or invalid in native config.xml");
+        nativeAppBinding=key;
+        return key;
+    }
+    private String statePrefix(String version) throws Exception {
+        return "binding:"+appBinding()+":v:"+version+":";
+    }
+    private static java.security.PublicKey rsaKey(String encoded) throws Exception {
+        if (encoded.length()>8192) throw new Exception("Invalid certificate key length");
+        java.security.PublicKey key=KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(Base64.decode(encoded,Base64.NO_WRAP)));
+        if (!(key instanceof java.security.interfaces.RSAPublicKey)) throw new Exception("Invalid RSA key");
+        int bits=((java.security.interfaces.RSAPublicKey)key).getModulus().bitLength();
+        if (bits<3072 || bits>8192) throw new Exception("Invalid RSA key size");
+        return key;
+    }
+    private static void verifyBytes(byte[] bytes,byte[] sig,java.security.PublicKey key,String error) throws Exception {
+        Signature verifier=Signature.getInstance("SHA256withRSA");
+        verifier.initVerify(key);verifier.update(bytes);
+        if (!verifier.verify(sig)) throw new Exception(error);
+    }
+    private static JSONObject signedCertificate(JSONObject object,java.security.PublicKey key) throws Exception {
+        String encoded=object.getString("payload"), signature=object.getString("signature");
+        if (encoded.length()>16384 || signature.length()>2048) throw new Exception("Certificate too large");
+        byte[] bytes=Base64.decode(encoded,Base64.NO_WRAP);
+        verifyBytes(bytes,Base64.decode(signature,Base64.NO_WRAP),key,"Invalid platform certificate signature");
+        return new JSONObject(new String(bytes,StandardCharsets.UTF_8));
+    }
+    private void verifyCertifiedEnvelope(JSONObject outer,byte[] payload,byte[] signature) throws Exception {
+        JSONObject identity=info();
+        JSONObject issuer=signedCertificate(outer.getJSONObject("issuer"),rsaKey(PLATFORM_ROOT_PUBLIC_KEY));
+        if (!"hu-issuer-v1".equals(issuer.getString("purpose")) || integer(issuer,"expires")<=System.currentTimeMillis()/1000L)
+            throw new Exception("Invalid or expired platform issuer");
+        JSONObject cert=signedCertificate(outer.getJSONObject("app_certificate"),rsaKey(issuer.getString("public_key")));
+        if (!"hu-app-v1".equals(cert.getString("purpose")) || !appBinding().equals(cert.getString("app_key")))
+            throw new Exception("Application certificate binding mismatch");
+        for(String field:new String[]{"app","platform","version"}) {
+            if(!identity.getString(field).equals(cert.getString(field))) throw new Exception("Wrong certificate target: "+field);
+        }
+        verifyBytes(payload,signature,rsaKey(cert.getString("public_key")),"Invalid signature");
+    }
+
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private Context context() { return cordova.getActivity().getApplicationContext(); }
     private JSONObject info() throws Exception {
         Context c = context();
         return new JSONObject().put("app", c.getPackageName()).put("platform", "android")
-            .put("version", c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName);
+            .put("version", c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName)
+            .put("appKey", appBinding());
     }
     private void fail(CallbackContext cb, String message) { setProgress("failed",0,0,0); busy.set(false); cb.error(message); }
     private static long integer(JSONObject p, String k) throws Exception {
@@ -38,7 +91,7 @@ public final class HotUpdate extends CordovaPlugin {
     @Override public boolean execute(String action, JSONArray args, CallbackContext cb) {
         if ("getProgress".equals(action)) { cb.success(progress); return true; }
         if ("getInfo".equals(action)) {
-            try { cb.success(info()); } catch (Exception e) { cb.error("Cannot read application identity"); }
+            try { cb.success(info()); } catch (Exception e) { cb.error("Cannot read application identity: "+e.getMessage()); }
             return true;
         }
         if (!"apply".equals(action) &&
@@ -59,7 +112,7 @@ public final class HotUpdate extends CordovaPlugin {
                     );
 
                 String cacheKey =
-                    "v:" + currentIdentity.getString("version") + ":envelope";
+                    statePrefix(currentIdentity.getString("version")) + "envelope";
 
                 final String envelope = fromCache
                     ? cacheState.getString(cacheKey, "")
@@ -78,10 +131,7 @@ public final class HotUpdate extends CordovaPlugin {
                 JSONObject outer = new JSONObject(envelope);
                 byte[] payload = Base64.decode(outer.getString("payload"), Base64.NO_WRAP);
                 byte[] signature = Base64.decode(outer.getString("signature"), Base64.NO_WRAP);
-                Signature verifier = Signature.getInstance("SHA256withRSA");
-                verifier.initVerify(KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(Base64.decode(PUBLIC_KEY, Base64.NO_WRAP))));
-                verifier.update(payload);
-                if (!verifier.verify(signature)) throw new Exception("Invalid signature");
+                verifyCertifiedEnvelope(outer,payload,signature);
                 JSONObject p = new JSONObject(new String(payload, StandardCharsets.UTF_8));
                 JSONObject identity = info();
                 for (String k : new String[]{"app", "platform", "version"}) {
@@ -89,7 +139,7 @@ public final class HotUpdate extends CordovaPlugin {
                 }
                 long format = integer(p, "format");
 
-                if (format != 1 && format != 2 && format != 3 && format != 4)
+                if (format != 4)
                     throw new Exception("Unsupported format");
                 long sequence = integer(p,"sequence"), expires = integer(p,"expires");
                 if (sequence < 1 || sequence > 9007199254740991L || expires <= System.currentTimeMillis()/1000L) throw new Exception("Invalid or expired release");
@@ -97,7 +147,7 @@ public final class HotUpdate extends CordovaPlugin {
                 if (format == 1 && (source.isEmpty() || source.getBytes(StandardCharsets.UTF_8).length > 262144)) throw new Exception("Invalid source size");
                 String digest = Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(payload), Base64.NO_WRAP);
                 SharedPreferences state = context().getSharedPreferences("company_hot_update", Context.MODE_PRIVATE);
-                String prefix = "v:" + identity.getString("version") + ":";
+                String prefix = statePrefix(identity.getString("version"));
                 long highest = state.getLong(prefix+"seq", 0);
                 if (sequence < highest || (sequence == highest && !digest.equals(state.getString(prefix+"digest", "")))) throw new Exception("Replay rejected");
                 // Prevent legacy releases from replacing a cumulative snapshot.
@@ -116,8 +166,9 @@ public final class HotUpdate extends CordovaPlugin {
                     setProgress("preparing",0,p.getJSONArray("files").length(),0);
                     java.util.Map<String,java.io.File> files=manifestFiles(p,requestedEndpoint,!fromCache,stats);
                     if (expires<=System.currentTimeMillis()/1000L) throw new Exception("Release expired during download");
-                    boolean changed=!envelope.equals(state.getString(cacheKey,""));
-                    if (!fromCache && changed && !state.edit().putLong(prefix+"seq",sequence).putString(prefix+"digest",digest).putString(cacheKey,envelope).commit())
+                    boolean changed=!digest.equals(state.getString(prefix+"digest",""));
+                    boolean envelopeChanged=!envelope.equals(state.getString(cacheKey,""));
+                    if (!fromCache && envelopeChanged && !state.edit().putLong(prefix+"seq",sequence).putString(prefix+"digest",digest).putString(cacheKey,envelope).commit())
                         throw new Exception("Cannot commit manifest");
                     JSONObject out=new JSONObject().put("status","applied").put("mode","manifest-replacement")
                         .put("sequence",sequence).put("cached",fromCache).put("restartRequired",!fromCache && (changed || (files.size()>0 && launchExpiry==0)))
@@ -211,7 +262,7 @@ public final class HotUpdate extends CordovaPlugin {
         java.util.Set<String> keep=new java.util.HashSet<>();
         for (java.io.File f:launchBlobs.values()) keep.add(f.getName());
         SharedPreferences state=context().getSharedPreferences("company_hot_update",Context.MODE_PRIVATE);
-        String raw=state.getString("v:"+info().getString("version")+":envelope", "");
+        String raw=state.getString(statePrefix(info().getString("version"))+"envelope", "");
         if (!raw.isEmpty()) {
             JSONObject old=new JSONObject(new String(Base64.decode(new JSONObject(raw).getString("payload"),Base64.NO_WRAP),StandardCharsets.UTF_8));
             if (integer(old,"format")==4) addHashes(keep,old);
@@ -376,7 +427,8 @@ public final class HotUpdate extends CordovaPlugin {
             String endpoint = android.net.Uri.parse(configured).buildUpon()
                 .appendQueryParameter("app", id.getString("app"))
                 .appendQueryParameter("platform", "android")
-                .appendQueryParameter("version", id.getString("version")).build().toString();
+                .appendQueryParameter("version", id.getString("version"))
+                .appendQueryParameter("appKey", appBinding()).build().toString();
             conn = (javax.net.ssl.HttpsURLConnection) new java.net.URL(endpoint).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(10000); conn.setReadTimeout(10000); conn.setUseCaches(false);
@@ -596,7 +648,7 @@ public final class HotUpdate extends CordovaPlugin {
         launchFiles = Collections.emptyMap();
         try {
             JSONObject identity = info();
-            String prefix = "v:" + identity.getString("version") + ":";
+            String prefix = statePrefix(identity.getString("version"));
             java.util.Map<String, ?> state = context().getSharedPreferences("company_hot_update", Context.MODE_PRIVATE).getAll();
             Object cached = state.get(prefix + "envelope");
             if (!(cached instanceof String)) return;
@@ -605,12 +657,9 @@ public final class HotUpdate extends CordovaPlugin {
             JSONObject outer = new JSONObject(envelope);
             byte[] payload = Base64.decode(outer.getString("payload"), Base64.NO_WRAP);
             byte[] signature = Base64.decode(outer.getString("signature"), Base64.NO_WRAP);
-            Signature verifier = Signature.getInstance("SHA256withRSA");
-            verifier.initVerify(KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(Base64.decode(PUBLIC_KEY, Base64.NO_WRAP))));
-            verifier.update(payload);
-            if (!verifier.verify(signature)) throw new Exception("Invalid cached signature");
+            verifyCertifiedEnvelope(outer,payload,signature);
             JSONObject p = new JSONObject(new String(payload, StandardCharsets.UTF_8));
-            if (integer(p,"format") == 1) return;
+            if (integer(p,"format") != 4) throw new Exception("Unsupported cached manifest format");
             for (String k : new String[]{"app", "platform", "version"})
                 if (!identity.getString(k).equals(p.getString(k))) throw new Exception("Wrong cached target");
             long seq = integer(p,"sequence"), expires = integer(p,"expires");

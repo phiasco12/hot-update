@@ -65,6 +65,11 @@ exports.checkAndApply = async function(endpoint, options) {
         url.searchParams.set('app', info.app);
         url.searchParams.set('platform', info.platform);
         url.searchParams.set('version', info.version);
+        url.searchParams.delete('appKey');
+        if (info.platform === 'android') {
+            if (!/^hu_[0-9a-f]{32}$/.test(info.appKey || '')) throw new Error('HotUpdateAppKey is missing from native config.xml');
+            url.searchParams.set('appKey', info.appKey);
+        }
         var controller = new AbortController();
         timer = setTimeout(function() { controller.abort(); }, 15000);
         networkPhase = true;
