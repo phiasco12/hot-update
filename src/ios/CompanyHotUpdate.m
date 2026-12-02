@@ -210,7 +210,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
 @property(nonatomic,copy) NSString *scheme;
 @property(nonatomic,copy) NSString *host;
 @property(nonatomic,copy) NSString *startPage;
-@property(nonatomic,copy) NSString *initError;
+@property(nonatomic,copy) NSString *startupError;
 @property(nonatomic) BOOL busy;
 @property(nonatomic) BOOL staged;
 @property(nonatomic) BOOL declined;
@@ -299,18 +299,18 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
                 if(strong && !strong.checked && !strong.busy && !strong.disposed && UIApplication.sharedApplication.applicationState==UIApplicationStateActive) [strong begin:recovery command:nil];
             });
         }
-    } @catch(NSException *e){ self.initError=e.reason; NSLog(@"[HotUpdate] Initialization: %@",e.reason); }
+    } @catch(NSException *e){ self.startupError=e.reason; NSLog(@"[HotUpdate] Initialization: %@",e.reason); }
 }
 - (void)send:(CDVInvokedUrlCommand *)command result:(NSDictionary *)result error:(NSString *)error {
     if(!command){if(error)NSLog(@"[HotUpdate] %@",error);return;}
     CDVPluginResult *r=error ? [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsString:error] : [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:result];
     [self.commandDelegate sendPluginResult:r callbackId:command.callbackId];
 }
-- (void)getInfo:(CDVInvokedUrlCommand *)command { [self send:command result:self.identity error:self.initError]; }
+- (void)getInfo:(CDVInvokedUrlCommand *)command { [self send:command result:self.identity error:self.startupError]; }
 - (void)getProgress:(CDVInvokedUrlCommand *)command { [self send:command result:self.progress error:nil]; }
 - (void)check:(CDVInvokedUrlCommand *)command { [self begin:[command argumentAtIndex:0] command:command]; }
 - (void)begin:(id)endpoint command:(CDVInvokedUrlCommand *)command {
-    if(self.initError || self.disposed){[self send:command result:nil error:self.initError ?: @"Plugin disposed"];return;}
+    if(self.startupError || self.disposed){[self send:command result:nil error:self.startupError ?: @"Plugin disposed"];return;}
     if(self.busy){[self send:command result:nil error:@"Update in progress"];return;}
     if(self.staged){[self send:command result:@{@"status":@"already-applied",@"restartRequired":@YES} error:nil];return;}
     if(![endpoint isKindOfClass:NSString.class]){[self send:command result:nil error:@"HTTPS endpoint required"];return;}
@@ -418,7 +418,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
 // replaced during a session; a manual relaunch is the only activation step.
 - (BOOL)overrideSchemeTask:(id<WKURLSchemeTask>)task {
     NSURLRequest *req=task.request;NSURL *url=req.URL;
-    if(self.initError || ![url.scheme.lowercaseString isEqual:self.scheme.lowercaseString] || ![url.host.lowercaseString isEqual:self.host] || url.port || url.user || url.password || ![req.HTTPMethod isEqual:@"GET"])return NO;
+    if(self.startupError || ![url.scheme.lowercaseString isEqual:self.scheme.lowercaseString] || ![url.host.lowercaseString isEqual:self.host] || url.port || url.user || url.password || ![req.HTTPMethod isEqual:@"GET"])return NO;
     NSString *path=url.path ?: @"";if([path hasPrefix:@"/"])path=[path substringFromIndex:1]; if(!path.length)path=self.startPage;
     if(!HUPath(path))return NO;
     NSDictionary *entry=self.launch[path];
