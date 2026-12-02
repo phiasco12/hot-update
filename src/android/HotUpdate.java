@@ -354,7 +354,7 @@ public final class HotUpdate extends CordovaPlugin {
     };
     @Override protected void pluginInitialize() {
         super.pluginInitialize();
-        if (!preferences.getString("HotUpdateRecoveryEndpoint", "").trim().isEmpty()) {
+        if (!preferences.getString("HotUpdateRecoveryEndpoint", "https://rooz-dev.co.uk/hot_update_app/public/check.php").trim().isEmpty()) {
             recoveryHandler.postDelayed(recoveryTask, 25000L);
         }
     }
@@ -367,7 +367,7 @@ public final class HotUpdate extends CordovaPlugin {
         javax.net.ssl.HttpsURLConnection conn = null;
         try {
             if (destroyed || onlineManifestApplied || busy.get()) return;
-            String configured = preferences.getString("HotUpdateRecoveryEndpoint", "").trim();
+            String configured = preferences.getString("HotUpdateRecoveryEndpoint", "https://rooz-dev.co.uk/hot_update_app/public/check.php").trim();
             java.net.URI uri = new java.net.URI(configured);
             if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null ||
                 uri.getRawUserInfo() != null || uri.getRawFragment() != null || uri.getRawQuery() != null)
@@ -409,6 +409,133 @@ public final class HotUpdate extends CordovaPlugin {
         } catch (Exception e) {
             android.util.Log.w("CompanyHotUpdate", "Native recovery check: " + e.getMessage());
         } finally { if (conn != null) conn.disconnect(); }
+    }
+
+
+    // Legacy file mode cannot intercept file:///android_asset requests.
+    // Build a complete verified launch tree before exposing it to the WebView.
+    private static final Object LOCAL_TREE_LOCK = new Object();
+    private static void deleteTree(java.io.File file) throws Exception {
+        if (!file.exists()) return;
+        if (java.nio.file.Files.isSymbolicLink(file.toPath())) {
+            java.nio.file.Files.delete(file.toPath()); return;
+        }
+        if (file.isDirectory()) {
+            java.io.File[] children = file.listFiles();
+            if (children == null) throw new Exception("Cannot list launch tree");
+            for (java.io.File child : children) deleteTree(child);
+        }
+        if (!file.delete()) throw new Exception("Cannot delete launch tree entry");
+    }
+    private static void copyStream(InputStream in, java.io.File target) throws Exception {
+        java.io.File parent = target.getParentFile();
+        if (!parent.isDirectory() && !parent.mkdirs()) throw new Exception("Cannot create launch directory");
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+            byte[] buffer = new byte[65536]; int n;
+            while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+        }
+    }
+    private void copyAssets(String asset, java.io.File target) throws Exception {
+        android.content.res.AssetManager assets = context().getAssets();
+        String[] names = assets.list(asset);
+        if (names != null && names.length > 0) {
+            if (!target.isDirectory() && !target.mkdirs()) throw new Exception("Cannot create asset directory");
+            for (String name : names) {
+                if (name.equals(".") || name.equals("..") || name.contains("/")) throw new Exception("Invalid asset name");
+                copyAssets(asset + "/" + name, new java.io.File(target, name));
+            }
+        } else {
+            try (InputStream in = assets.open(asset)) { copyStream(in, target); }
+        }
+    }
+    private synchronized String prepareLocalLaunch(String originalUrl) throws Exception {
+        android.net.Uri uri = android.net.Uri.parse(originalUrl);
+        String assetPath = uri.getPath();
+        if (assetPath == null || !assetPath.startsWith("/android_asset/www/")) throw new Exception("Invalid launch URL");
+        String relative = assetPath.substring("/android_asset/www/".length());
+        if (!validReplacementPath(relative) || !relative.toLowerCase(java.util.Locale.ROOT).endsWith(".html"))
+            throw new Exception("Invalid launch entry");
+        synchronized (LOCAL_TREE_LOCK) {
+            loadLaunchFiles();
+            // The existing launch verifier has already checked the signature,
+            // app/platform/version, expiry, replay state and all blob hashes.
+            java.io.File base = new java.io.File(context().getNoBackupFilesDir(), "company-hot-update-launch");
+            if (!base.isDirectory() && !base.mkdirs()) throw new Exception("Cannot create launch root");
+            java.io.File active = new java.io.File(base, "www");
+            java.io.File stage = new java.io.File(base, "staging");
+            java.io.File previous = new java.io.File(base, "previous");
+            // Never launch an unverified tree left by an interrupted activation.
+            deleteTree(stage); deleteTree(previous);
+            if (!stage.mkdirs()) throw new Exception("Cannot create launch staging directory");
+            try {
+                copyAssets("www", stage);
+                for (java.util.Map.Entry<String, byte[]> e : launchFiles.entrySet()) {
+                    java.io.File target = new java.io.File(stage, e.getKey());
+                    if (!validReplacementPath(e.getKey()) || !target.isFile()) throw new Exception("Unknown asset: " + e.getKey());
+                    try (InputStream in = new ByteArrayInputStream(e.getValue())) { copyStream(in, target); }
+                }
+                for (java.util.Map.Entry<String, java.io.File> e : launchBlobs.entrySet()) {
+                    java.io.File target = new java.io.File(stage, e.getKey());
+                    if (!validReplacementPath(e.getKey()) || !target.isFile()) throw new Exception("Unknown asset: " + e.getKey());
+                    try (InputStream in = new java.io.FileInputStream(e.getValue())) { copyStream(in, target); }
+                    // Verify the copied content against the content-addressed filename.
+                    if (!validBlob(target, e.getValue().length(), e.getValue().getName())) throw new Exception("Launch copy failed verification");
+                }
+                if (!new java.io.File(stage, relative).isFile() || !new java.io.File(stage, "cordova.js").isFile())
+                    throw new Exception("Launch tree incomplete");
+                if (active.exists() && !active.renameTo(previous)) throw new Exception("Cannot move previous launch tree");
+                if (!stage.renameTo(active)) {
+                    if (previous.exists()) previous.renameTo(active);
+                    throw new Exception("Cannot activate launch tree");
+                }
+                try { deleteTree(previous); } catch (Exception cleanup) {
+                    android.util.Log.w("CompanyHotUpdate", "Old launch tree cleanup failed", cleanup);
+                }
+                android.net.Uri.Builder out = android.net.Uri.fromFile(new java.io.File(active, relative)).buildUpon();
+                if (uri.getEncodedQuery() != null) out.encodedQuery(uri.getEncodedQuery());
+                if (uri.getEncodedFragment() != null) out.encodedFragment(uri.getEncodedFragment());
+                return out.build().toString();
+            } finally { if (stage.exists()) try { deleteTree(stage); } catch (Exception ignored) {} }
+        }
+    }
+    // Cordova instantiates this engine from the Android-only plugin preference.
+    // The application's own config.xml and its legacy file mode remain unchanged.
+    public static final class LocalEngine extends org.apache.cordova.engine.SystemWebViewEngine {
+        private boolean initialLaunch;
+        private boolean closed;
+        private String originalEntry, resolvedEntry;
+        private int generation;
+        public LocalEngine(Context context, org.apache.cordova.CordovaPreferences prefs) { super(context, prefs); }
+        @Override public void loadUrl(final String url, final boolean clearNavigationStack) {
+            final int request = ++generation;
+            if (closed) return;
+            if (initialLaunch && url.equals(originalEntry) && resolvedEntry != null) {
+                super.loadUrl(resolvedEntry, clearNavigationStack); return;
+            }
+            if (initialLaunch || !preferences.getBoolean("AndroidInsecureFileModeEnabled", false) ||
+                !url.startsWith("file:///android_asset/www/")) {
+                super.loadUrl(url, clearNavigationStack); return;
+            }
+            initialLaunch = true;
+            originalEntry = url;
+            org.apache.cordova.CordovaPlugin p = pluginManager.getPlugin("CompanyHotUpdate");
+            if (!(p instanceof HotUpdate)) { super.loadUrl(url, clearNavigationStack); return; }
+            HotUpdate updater = (HotUpdate)p;
+            cordova.getThreadPool().execute(() -> {
+                String resolved = url;
+                try { resolved = updater.prepareLocalLaunch(url); }
+                catch (Exception e) { android.util.Log.e("CompanyHotUpdate", "Cannot prepare verified local launch", e); }
+                final String launch = resolved;
+                android.app.Activity activity = cordova.getActivity();
+                if (activity != null) activity.runOnUiThread(() -> {
+                    if (!closed && request == generation) {
+                        resolvedEntry = launch;
+                        LocalEngine.super.loadUrl(launch, clearNavigationStack);
+                    }
+                });
+            });
+        }
+        @Override public void destroy() { closed = true; ++generation; super.destroy(); }
     }
 
     private static final String REPLACEMENT_PREFIX = "__hotupdate__/";
