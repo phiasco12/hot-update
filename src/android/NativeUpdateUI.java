@@ -82,7 +82,7 @@ final class NativeUpdateUI {
         main.post(()->{
             if(!available()||d.done.get()){d.finish(false);return;}
             try{
-                screen(repair?"Repair update?":"Update available",(downloadBytes>0?size(downloadBytes)+" to download. ":"No additional files to download. ")+"The app will reload after the update is ready.");
+                screen(repair?"Repair update?":"Update available",(downloadBytes>0?size(downloadBytes)+" to download. ":"No additional files to download. ")+"After installation, you will need to close and reopen the app.");
                 ring.mode=0;ring.invalidate();dialog.setCancelable(true);dialog.setOnCancelListener(x->{d.finish(false);dismiss();});
                 Button yes=button("Update now",true), later=button("Later",false);margin(actions,yes,-2,0);margin(actions,later,-2,5);
                 yes.setOnClickListener(v->{if(d.done.get()||!available()){d.finish(false);dismiss();return;}try{begin(downloadBytes);d.finish(true);if(!d.accepted)dismiss();}catch(RuntimeException e){dismiss();d.finish(false);}});
@@ -105,17 +105,18 @@ final class NativeUpdateUI {
         });
     }
     void failure(){main.post(()->{if(disposed||!showingProgress||dialog==null)return;dismiss();if(!available())return;try{screen("Update could not finish","No new release was activated. Please try again when you are ready.");ring.mode=3;ring.invalidate();dialog.setCancelable(true);Button close=button("Continue",true);margin(actions,close,-2,0);close.setOnClickListener(v->dismiss());}catch(RuntimeException e){dismiss();}});}
-    /** At this point the manifest is committed; activate by recreating Cordova Activity. */
+    /** At this point the manifest is committed; show the manual restart instructions. */
     void success(Runnable restart){main.post(()->{if(disposed)return;pendingRestart=restart;showSuccess();});}
     private void showSuccess(){
         main.removeCallbacks(performRestart);
         if(pendingRestart==null)return;
         if(!available()){dismiss();return;}
         try{
-            screen("Update ready","Download and verification complete. Reloading the app…");dialog.setCancelable(false);ring.animateSuccess();
+            screen("Update ready","Update installed successfully. To see the changes, completely close the app from your recent apps screen (swipe it away), then reopen it.");dialog.setCancelable(false);ring.animateSuccess();
             heading.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED);
-            main.postDelayed(performRestart,2200);
-        }catch(RuntimeException e){dismiss();main.post(performRestart);}
+            Button close=button("OK",true);margin(actions,close,-2,0);
+            close.setOnClickListener(v->performRestart.run());
+        }catch(RuntimeException e){dismiss();pendingRestart=null;}
     }
     void pause(){paused=true;Decision d=pending;if(d!=null)d.finish(false);main.post(()->{main.removeCallbacks(performRestart);if(!showingProgress)dismiss();});}
     void resume(){paused=false;main.post(()->{if(pendingRestart!=null)showSuccess();});}

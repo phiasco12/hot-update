@@ -203,32 +203,7 @@ public final class HotUpdate extends CordovaPlugin {
                         out.put("restartRequired",true).put("restartScheduled",true);
                     }
                     busy.set(false); cb.success(out);
-                    if(showSuccess && nativeUpdateUI!=null) nativeUpdateUI.success(()->{
-                        android.app.Activity a=cordova.getActivity();
-                        if (!destroyed && a != null && !a.isFinishing() && !a.isDestroyed()) {
-                            // The verified manifest is already committed. Drop only
-                            // WebView resource caches, not cookies or web storage.
-                            try {
-                                android.view.View view = webView.getView();
-                                if (view instanceof android.webkit.WebView) {
-                                    android.webkit.WebView browser = (android.webkit.WebView) view;
-                                    browser.stopLoading();
-                                    browser.clearCache(true);
-                                }
-                            } catch (RuntimeException error) {
-                                android.util.Log.w("CompanyHotUpdate", "Resource cache reset failed", error);
-                            }
-                            // Start a fresh task instead of restoring Activity state.
-                            // This creates a new Cordova WebView and launch snapshot.
-                            android.content.Intent restart = android.content.Intent.makeRestartActivityTask(a.getComponentName());
-                            try {
-                                a.startActivity(restart);
-                            } catch (RuntimeException error) {
-                                android.util.Log.e("CompanyHotUpdate", "Fresh task restart failed", error);
-                                a.recreate();
-                            }
-                        }
-                    });
+                    if(showSuccess && nativeUpdateUI!=null) nativeUpdateUI.success(()->{});
                     return;
                 }
                 if (format == 2 || format == 3) {
