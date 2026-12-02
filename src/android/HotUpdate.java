@@ -74,7 +74,7 @@ public final class HotUpdate extends CordovaPlugin {
         verifyBytes(payload,signature,rsaKey(cert.getString("public_key")),"Invalid signature");
     }
 
-    private final AtomicBoolean busy = new AtomicBoolean(false);
+    private static final AtomicBoolean busy = new AtomicBoolean(false);
     private Context context() { return cordova.getActivity().getApplicationContext(); }
     private JSONObject info() throws Exception {
         Context c = context();
@@ -82,7 +82,12 @@ public final class HotUpdate extends CordovaPlugin {
             .put("version", c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName)
             .put("appKey", appBinding());
     }
-    private void fail(CallbackContext cb, String message) { setProgress("failed",0,0,0); busy.set(false); cb.error(message); }
+    private void fail(CallbackContext cb, String message) {
+        boolean wasInteractive=userUpdateInProgress;
+        userUpdateInProgress=false;setProgress("failed",0,0,0);
+        if(wasInteractive && nativeUpdateUI!=null) nativeUpdateUI.failure();
+        busy.set(false);cb.error(message);
+    }
     private static long integer(JSONObject p, String k) throws Exception {
         Object value = p.get(k);
         if (!(value instanceof Integer || value instanceof Long)) throw new Exception("Invalid integer: " + k);
@@ -96,7 +101,9 @@ public final class HotUpdate extends CordovaPlugin {
         }
         if (!"apply".equals(action) &&
             !"applyCached".equals(action)) return false;
+        if (restartScheduled) { cb.error("Update is ready; app restart pending"); return true; }
         if (!busy.compareAndSet(false, true)) { cb.error("Update in progress"); return true; }
+        userUpdateInProgress=false;plannedDownloadBytes=0;lastProgressAt=0;
         setProgress("preparing",0,0,0);
         final boolean fromCache = "applyCached".equals(action);
         final String requestedEnvelope = args.optString(0, "");
@@ -162,11 +169,25 @@ public final class HotUpdate extends CordovaPlugin {
                                 if (format == 4) {
                     if (envelope.length()>1048576) throw new Exception("Manifest too large");
                     loadLaunchFiles();
+                    boolean changed=!digest.equals(state.getString(prefix+"digest",""));
                     long[] stats=new long[3];
+                    if (!fromCache) {
+                        plannedDownloadBytes=plannedDownload(p);
+                        boolean repair=!changed && (plannedDownloadBytes>0 || (p.getJSONArray("files").length()>0 && launchExpiry==0));
+                        if(changed || repair) {
+                            if(declinedThisLaunch || nativeUpdateUI==null || !nativeUpdateUI.confirm(plannedDownloadBytes,repair)) {
+                                declinedThisLaunch=true;onlineManifestApplied=true;
+                                setProgress("deferred",0,0,0);
+                                busy.set(false);cb.success(new JSONObject().put("status","deferred").put("sequence",sequence).put("restartRequired",false));return;
+                            }
+                            userUpdateInProgress=true;
+                            if(destroyed || expires<=System.currentTimeMillis()/1000L)throw new Exception("Update no longer available");
+                        }
+                    }
                     setProgress("preparing",0,p.getJSONArray("files").length(),0);
                     java.util.Map<String,java.io.File> files=manifestFiles(p,requestedEndpoint,!fromCache,stats);
                     if (expires<=System.currentTimeMillis()/1000L) throw new Exception("Release expired during download");
-                    boolean changed=!digest.equals(state.getString(prefix+"digest",""));
+                    if(destroyed)throw new Exception("Application was closed before update could be saved");
                     boolean envelopeChanged=!envelope.equals(state.getString(cacheKey,""));
                     if (!fromCache && envelopeChanged && !state.edit().putLong(prefix+"seq",sequence).putString(prefix+"digest",digest).putString(cacheKey,envelope).commit())
                         throw new Exception("Cannot commit manifest");
@@ -175,7 +196,18 @@ public final class HotUpdate extends CordovaPlugin {
                         .put("fileCount",files.size()).put("downloadedFiles",stats[0]).put("downloadedBytes",stats[1]).put("reusedFiles",stats[2]);
                     setProgress("complete",files.size(),files.size(),stats[1]);
                     if (!fromCache) onlineManifestApplied = true;
-                    busy.set(false); cb.success(out); return;
+                    boolean showSuccess=userUpdateInProgress;
+                    userUpdateInProgress=false;
+                    if(showSuccess) {
+                        restartScheduled=true;
+                        out.put("restartRequired",true).put("restartScheduled",true);
+                    }
+                    busy.set(false); cb.success(out);
+                    if(showSuccess && nativeUpdateUI!=null) nativeUpdateUI.success(()->{
+                        android.app.Activity a=cordova.getActivity();
+                        if(!destroyed && a!=null && !a.isFinishing() && !a.isDestroyed()) a.recreate();
+                    });
+                    return;
                 }
                 if (format == 2 || format == 3) {
                     java.util.Map<String, byte[]> files = releaseFiles(p);
@@ -250,11 +282,49 @@ public final class HotUpdate extends CordovaPlugin {
 
 
 
+
+    private NativeUpdateUI nativeUpdateUI;
+    private volatile long plannedDownloadBytes;
+    private volatile boolean userUpdateInProgress;
+    private volatile boolean restartScheduled;
+    private volatile boolean declinedThisLaunch;
+    // Calculate only missing, unique, signed blobs; never estimate from a timer.
+    private long plannedDownload(JSONObject p) throws Exception {
+        JSONArray entries=p.getJSONArray("files");
+        if(entries.length()>1000) throw new Exception("Too many files");
+        java.io.File dir=blobDir();
+        java.util.Set<String> paths=new java.util.HashSet<>();
+        java.util.Map<String,Long> hashes=new java.util.HashMap<>();
+        long releaseBytes=0, missingBytes=0;
+        for(int i=0;i<entries.length();i++) {
+            JSONObject entry=entries.getJSONObject(i);
+            String path=entry.getString("path"),hash=entry.getString("sha256");
+            long size=integer(entry,"size");
+            if(!validReplacementPath(path)||!paths.add(path)||!hash.matches("[0-9a-f]{64}")||size<1||size>BLOB_MAX||(releaseBytes+=size)>RELEASE_MAX)
+                throw new Exception("Invalid manifest entry: "+path);
+            try(InputStream original=context().getAssets().open("www/"+path)) { }
+            Long prior=hashes.put(hash,size);
+            if(prior!=null){if(prior.longValue()!=size)throw new Exception("Conflicting blob sizes");continue;}
+            if(!validBlob(new java.io.File(dir,hash),size,hash)) missingBytes+=size;
+        }
+        return missingBytes;
+    }
+    @Override public void onPause(boolean multitasking) {
+        if(nativeUpdateUI!=null)nativeUpdateUI.pause();
+        super.onPause(multitasking);
+    }
+    @Override public void onResume(boolean multitasking) {
+        super.onResume(multitasking);
+        if(nativeUpdateUI!=null)nativeUpdateUI.resume();
+    }
+
     private volatile JSONObject progress = new JSONObject();
     private long lastProgressAt;
     private void setProgress(String phase, long files, long total, long bytes) {
         try { progress = new JSONObject().put("phase",phase).put("processedFiles",files)
-            .put("totalFiles",total).put("downloadedBytes",bytes); } catch (Exception ignored) { }
+            .put("totalFiles",total).put("downloadedBytes",bytes).put("totalDownloadBytes",plannedDownloadBytes)
+            .put("percent", "complete".equals(phase)?100:plannedDownloadBytes==0?0:Math.min(100,bytes*100/plannedDownloadBytes)); } catch (Exception ignored) { }
+        if(userUpdateInProgress && nativeUpdateUI!=null)nativeUpdateUI.progress(bytes,plannedDownloadBytes,phase);
     }
     // Retain the current launch, committed manifest and every incoming hash.
     // Only evict unreferenced content when space is actually needed.
@@ -333,7 +403,7 @@ public final class HotUpdate extends CordovaPlugin {
             try (java.io.FileOutputStream out=new java.io.FileOutputStream(temp)) {
                 byte[] buffer=new byte[65536]; int n;
                 while ((n=in.read(buffer))!=-1) {
-                    if (android.os.SystemClock.elapsedRealtime()>deadline) throw new Exception("Download deadline exceeded");
+                    if (destroyed || android.os.SystemClock.elapsedRealtime()>deadline) throw new Exception("Download interrupted or deadline exceeded");
                     total+=n; if (total>size) throw new Exception("Blob exceeds signed size");
                     d.update(buffer,0,n); out.write(buffer,0,n);
                     if (network && android.os.SystemClock.elapsedRealtime()-lastProgressAt>=200) { lastProgressAt=android.os.SystemClock.elapsedRealtime(); setProgress("downloading",index,count,completedBytes+total); }
@@ -405,12 +475,14 @@ public final class HotUpdate extends CordovaPlugin {
     };
     @Override protected void pluginInitialize() {
         super.pluginInitialize();
+        nativeUpdateUI=new NativeUpdateUI(cordova.getActivity());
         if (!preferences.getString("HotUpdateRecoveryEndpoint", "https://rooz-dev.co.uk/hot_update_app/public/check.php").trim().isEmpty()) {
             recoveryHandler.postDelayed(recoveryTask, 25000L);
         }
     }
     @Override public void onDestroy() {
         destroyed = true;
+        if(nativeUpdateUI!=null)nativeUpdateUI.destroy();
         recoveryHandler.removeCallbacks(recoveryTask);
         super.onDestroy();
     }

@@ -1,6 +1,6 @@
 {
   "name": "cordova-plugin-company-hot-update",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Signed JavaScript hotfix proof of concept",
   "cordova": {
     "id": "cordova-plugin-company-hot-update",
