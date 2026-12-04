@@ -9,6 +9,9 @@
 </feature></config-file>
     <source-file src="src/android/HotUpdate.java" target-dir="src/com/company/hotupdate" />
     <source-file src="src/android/NativeUpdateUI.java" target-dir="src/com/company/hotupdate" />
+
+    <preference name="ANDROIDX_WEBKIT_VERSION" default="1.12.1"/>
+<framework src="androidx.webkit:webkit:$ANDROIDX_WEBKIT_VERSION"/>
   </platform>
   <platform name="ios">
     <config-file target="config.xml" parent="/*"><feature name="CompanyHotUpdate"><param name="ios-package" value="CompanyHotUpdate" /><param name="onload" value="true" /></feature></config-file>
