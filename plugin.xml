@@ -17,5 +17,6 @@
     <framework src="Security.framework" />
     <framework src="WebKit.framework" />
     <framework src="QuartzCore.framework" />
+    <framework src="androidx.webkit:webkit:1.12.1"/>
   </platform>
 </plugin>
