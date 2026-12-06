@@ -99,6 +99,13 @@ public final class HotUpdate extends CordovaPlugin {
             try { cb.success(info()); } catch (Exception e) { cb.error("Cannot read application identity: "+e.getMessage()); }
             return true;
         }
+        if ("getBuildInventory".equals(action) || "getRemotePluginConfig".equals(action)) {
+            cordova.getThreadPool().execute(() -> {
+                try { cb.success("getBuildInventory".equals(action) ? advancedInventory() : remotePluginConfig()); }
+                catch (Exception e) { cb.error(e.getMessage() == null ? "Cannot read advanced configuration" : e.getMessage()); }
+            });
+            return true;
+        }
         if (!"apply".equals(action) &&
             !"applyCached".equals(action)) return false;
         if (restartScheduled) { cb.error("Update is ready; app restart pending"); return true; }
@@ -297,7 +304,7 @@ public final class HotUpdate extends CordovaPlugin {
             JSONObject entry=entries.getJSONObject(i);
             String path=entry.getString("path"),hash=entry.getString("sha256");
             long size=integer(entry,"size");
-            if(!validReplacementPath(path)||!paths.add(path)||!hash.matches("[0-9a-f]{64}")||size<1||size>BLOB_MAX||(releaseBytes+=size)>RELEASE_MAX)
+            if(!validSignedEntry(entry)||!paths.add(path)||!hash.matches("[0-9a-f]{64}")||size<1||size>BLOB_MAX||(releaseBytes+=size)>RELEASE_MAX)
                 throw new Exception("Invalid manifest entry: "+path);
             try(InputStream original=context().getAssets().open("www/"+path)) { }
             Long prior=hashes.put(hash,size);
@@ -420,7 +427,7 @@ public final class HotUpdate extends CordovaPlugin {
         java.util.Set<String> paths=new java.util.HashSet<>(); long declared=0;
         for(int i=0;i<entries.length();i++) {
             JSONObject entry=entries.getJSONObject(i); String path=entry.getString("path"), hash=entry.getString("sha256"); long size=integer(entry,"size");
-            if(!validReplacementPath(path)||!paths.add(path)||!hash.matches("[0-9a-f]{64}")||size<1||size>BLOB_MAX||(declared+=size)>RELEASE_MAX) throw new Exception("Invalid manifest entry: "+path);
+            if(!validSignedEntry(entry)||!paths.add(path)||!hash.matches("[0-9a-f]{64}")||size<1||size>BLOB_MAX||(declared+=size)>RELEASE_MAX) throw new Exception("Invalid manifest entry: "+path);
             try(InputStream original=context().getAssets().open("www/"+path)) { }
         }
         long deadline=android.os.SystemClock.elapsedRealtime()+300000L;
@@ -429,7 +436,7 @@ public final class HotUpdate extends CordovaPlugin {
             JSONObject entry=entries.getJSONObject(i);
             String path=entry.getString("path"), hash=entry.getString("sha256");
             long size=integer(entry,"size");
-            if (!validReplacementPath(path) || result.containsKey(path) || !hash.matches("[0-9a-f]{64}") || size<1 || size>BLOB_MAX || (total+=size)>RELEASE_MAX)
+            if (!validSignedEntry(entry) || result.containsKey(path) || !hash.matches("[0-9a-f]{64}") || size<1 || size>BLOB_MAX || (total+=size)>RELEASE_MAX)
                 throw new Exception("Invalid manifest entry: "+path);
             try (InputStream original=context().getAssets().open("www/"+path)) { }
             java.io.File target=new java.io.File(dir,hash);
@@ -440,6 +447,14 @@ public final class HotUpdate extends CordovaPlugin {
                     try (InputStream in=new ByteArrayInputStream(legacy)) { storeBlob(dir,target,in,size,hash,deadline,keep,false,i,entries.length(),stats[1]); }
                     stats[2]++;
                 } else {
+                    byte[] reconstructed = HUAdvanced.tryDelta(entry,dir,this::openBundledAsset,(patchHash,patchSize)-> {
+                        byte[] patch=fetchPartialPatch(endpoint,patchHash,patchSize,deadline);
+                        stats[1]+=patch.length;return patch;
+                    });
+                    if(reconstructed!=null){
+                        try(InputStream in=new ByteArrayInputStream(reconstructed)){storeBlob(dir,target,in,size,hash,deadline,keep,false,i,entries.length(),stats[1]);}
+                        stats[0]++;
+                    }else{
                     java.net.URI uri=new java.net.URI(endpoint);
                     if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost()==null || uri.getRawUserInfo()!=null || uri.getRawFragment()!=null) throw new Exception("Invalid HTTPS endpoint");
                     String address=endpoint+(uri.getRawQuery()==null?"?":"&")+"blob="+hash;
@@ -451,6 +466,7 @@ public final class HotUpdate extends CordovaPlugin {
                         try (InputStream in=conn.getInputStream()) { storeBlob(dir,target,in,size,hash,deadline,keep,true,i,entries.length(),stats[1]); }
                         stats[0]++; stats[1]+=size;
                     } finally { conn.disconnect(); }
+                    }
                 }
             } else stats[2]++;
             if (download) { target.setLastModified(System.currentTimeMillis()); setProgress("verifying",i+1,entries.length(),stats[1]); }
@@ -497,7 +513,7 @@ public final class HotUpdate extends CordovaPlugin {
                 .appendQueryParameter("app", id.getString("app"))
                 .appendQueryParameter("platform", "android")
                 .appendQueryParameter("version", id.getString("version"))
-                .appendQueryParameter("appKey", appBinding()).build().toString();
+                .appendQueryParameter("appKey", appBinding()).appendQueryParameter("huAdvanced", "1").build().toString();
             conn = (javax.net.ssl.HttpsURLConnection) new java.net.URL(endpoint).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(10000); conn.setReadTimeout(10000); conn.setUseCaches(false);
@@ -597,7 +613,7 @@ public final class HotUpdate extends CordovaPlugin {
                 }
                 for (java.util.Map.Entry<String, java.io.File> e : launchBlobs.entrySet()) {
                     java.io.File target = new java.io.File(stage, e.getKey());
-                    if (!validReplacementPath(e.getKey()) || !target.isFile()) throw new Exception("Unknown asset: " + e.getKey());
+                    if (!(validReplacementPath(e.getKey()) || HUAdvanced.wrapperPath(e.getKey())) || !target.isFile()) throw new Exception("Unknown asset: " + e.getKey());
                     try (InputStream in = new java.io.FileInputStream(e.getValue())) { copyStream(in, target); }
                     // Verify the copied content against the content-addressed filename.
                     if (!validBlob(target, e.getValue().length(), e.getValue().getName())) throw new Exception("Launch copy failed verification");
@@ -677,6 +693,33 @@ public final class HotUpdate extends CordovaPlugin {
             case "ico": return "image/x-icon";
             default: return null;
         }
+    }
+    private InputStream openBundledAsset(String path) throws Exception {
+        return context().getAssets().open("www/"+path);
+    }
+    private boolean validSignedEntry(JSONObject entry)throws Exception {
+        return HUAdvanced.validateEntry(entry,validReplacementPath(entry.getString("path")),"cordova",this::openBundledAsset);
+    }
+    private byte[] fetchPartialPatch(String endpoint,String hash,int size,long deadline)throws Exception {
+        java.net.URI uri=new java.net.URI(endpoint);
+        if(!"https".equalsIgnoreCase(uri.getScheme())||uri.getHost()==null||uri.getRawUserInfo()!=null||uri.getRawFragment()!=null)throw new Exception("Invalid HTTPS endpoint");
+        if(destroyed||android.os.SystemClock.elapsedRealtime()>deadline)throw new Exception("Download interrupted");
+        javax.net.ssl.HttpsURLConnection conn=(javax.net.ssl.HttpsURLConnection)new java.net.URL(endpoint+(uri.getRawQuery()==null?"?":"&")+"blob="+hash).openConnection();
+        try {
+            conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(15000);conn.setReadTimeout(15000);conn.setUseCaches(false);conn.setRequestProperty("Accept-Encoding","identity");
+            if(conn.getResponseCode()!=200)throw new Exception("Partial blob unavailable");
+            try(InputStream in=conn.getInputStream()){return HUBytePatch.read(in,size,()->{if(destroyed||android.os.SystemClock.elapsedRealtime()>deadline)throw new Exception("Download interrupted");});}
+        }finally{conn.disconnect();}
+    }
+    private JSONObject advancedInventory()throws Exception {
+        byte[] data=HUAdvanced.asset(this::openBundledAsset,"cordova_plugins.js",HUAdvanced.INVENTORY_MAX);
+        return new JSONObject().put("framework","cordova").put("fileName","cordova_plugins.js").put("base64",Base64.encodeToString(data,Base64.NO_WRAP)).put("sha256",HUBytePatch.hash(data));
+    }
+    private synchronized JSONObject remotePluginConfig()throws Exception {
+        loadLaunchFiles();byte[] data=null;java.io.File cached=launchBlobs.get(HUAdvanced.CONFIG);
+        if(cached!=null){data=HUAdvanced.file(cached,HUAdvanced.CONFIG_MAX);if(data==null||!HUBytePatch.hash(data).equals(cached.getName()))throw new Exception("Verified remote configuration unavailable");}
+        else try{data=HUAdvanced.asset(this::openBundledAsset,HUAdvanced.CONFIG,HUAdvanced.CONFIG_MAX);}catch(java.io.FileNotFoundException absent){}
+        return HUAdvanced.parseConfig(data);
     }
     private boolean validReplacementPath(String path) {
         if (path == null || path.length() > 240 ||
@@ -762,10 +805,11 @@ public final class HotUpdate extends CordovaPlugin {
         boolean legacy = requestedPath.startsWith(REPLACEMENT_PREFIX);
         String path = legacy ? requestedPath.substring(REPLACEMENT_PREFIX.length()) : requestedPath;
         if (!legacy && path.isEmpty()) path = "index.html";
-        if (!validReplacementPath(path)) return legacy ? missing() : null;
+        if (!validReplacementPath(path) && !HUAdvanced.wrapperPath(path)) return legacy ? missing() : null;
         // All requests in this WebView use the same verified launch snapshot.
         // Expiry is checked when the snapshot is loaded, not between resources.
         loadLaunchFiles();
+        if(HUAdvanced.wrapperPath(path) && (legacy || !launchBlobs.containsKey(path)))return legacy?missing():null;
         byte[] bytes = launchFiles.get(path);
         if (bytes != null) return response(path, new ByteArrayInputStream(bytes));
         java.io.File blob = launchBlobs.get(path);

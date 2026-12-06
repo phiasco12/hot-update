@@ -142,6 +142,8 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     return d.bytes;
 }
 
+#import "HUAdvanced.h"
+
 // A native card with an animated progress ring. The same view controller is
 // retained from confirmation to completion, so no alert presentation race.
 @interface HUUpdatePanel : UIViewController
@@ -243,7 +245,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     for(id e in p[@"files"]){
         HURequire([e isKindOfClass:NSDictionary.class],@"Invalid file entry");
         NSString *path=e[@"path"],*hash=e[@"sha256"]; long long size=HUInt(e[@"size"]);
-        HURequire(HUPath(path) && ![paths containsObject:path.lowercaseString] && HUMatches(hash,@"^[0-9a-f]{64}$") && size>0 && size<=HUBlobMax && (total+=(NSUInteger)size)<=HUReleaseMax,@"Invalid manifest path, size or hash");
+        HURequire(HUAdvancedEntry(e,HUPath(path),self.bundleWWW,@"cordova") && ![paths containsObject:path.lowercaseString] && HUMatches(hash,@"^[0-9a-f]{64}$") && size>0 && size<=HUBlobMax && (total+=(NSUInteger)size)<=HUReleaseMax,@"Invalid manifest path, size or hash");
         [paths addObject:path.lowercaseString];
         NSURL *original=[self.bundleWWW URLByAppendingPathComponent:path]; NSNumber *regular=nil;
         HURequire([original getResourceValue:&regular forKey:NSURLIsRegularFileKey error:NULL] && regular.boolValue,@"Replacement path is not in the original application bundle");
@@ -312,7 +314,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     [self.commandDelegate sendPluginResult:r callbackId:command.callbackId];
 }
 - (NSDictionary *)activationInfo {
-    NSMutableDictionary *info=[@{@"iosRevision":@112,@"storedSequence":self.state[@"sequence"] ?: @0,
+    NSMutableDictionary *info=[@{@"iosRevision":@120,@"storedSequence":self.state[@"sequence"] ?: @0,
         @"activeSequence":self.launchSequence ?: @0,@"activeFiles":@(self.launch.count),
         @"servedUpdatedFiles":@(self.servedPaths.count),@"interceptedRequests":@(self.interceptedRequests),
         @"servedPaths":[self.servedPaths.allObjects sortedArrayUsingSelector:@selector(compare:)],
@@ -326,6 +328,14 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     [self send:command result:info error:nil];
 }
 - (void)getProgress:(CDVInvokedUrlCommand *)command { [self send:command result:self.progress error:nil]; }
+- (void)getBuildInventory:(CDVInvokedUrlCommand *)command {
+    @try{HURequire(!self.startupError&&self.bundleWWW!=nil,@"Native build unavailable");[self send:command result:HUAdvancedBuildInventory(self.bundleWWW,@"cordova") error:nil];}
+    @catch(NSException *error){[self send:command result:nil error:error.reason ?: @"Cannot read build inventory"];}
+}
+- (void)getRemotePluginConfig:(CDVInvokedUrlCommand *)command {
+    @try{HURequire(!self.startupError&&self.bundleWWW!=nil,@"Native build unavailable");[self send:command result:HUAdvancedRemoteConfig(self.bundleWWW,self.directory,self.launch) error:nil];}
+    @catch(NSException *error){[self send:command result:nil error:error.reason ?: @"Cannot read remote configuration"];}
+}
 - (void)check:(CDVInvokedUrlCommand *)command { [self begin:[command argumentAtIndex:0] command:command]; }
 - (void)begin:(id)endpoint command:(CDVInvokedUrlCommand *)command {
     if(self.startupError || self.disposed){[self send:command result:nil error:self.startupError ?: @"Plugin disposed"];return;}
@@ -350,9 +360,9 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     NSURLComponents *u=[NSURLComponents componentsWithString:text];
     HURequire([u.scheme.lowercaseString isEqual:@"https"] && u.host.length && !u.user && !u.password && !u.fragment && u.URL!=nil,@"HTTPS endpoint required");
     NSMutableArray *q=[NSMutableArray array];
-    for(NSURLQueryItem *item in u.queryItems ?: @[])if(![@[@"app",@"platform",@"version",@"appKey",@"blob"] containsObject:item.name])[q addObject:item];
+    for(NSURLQueryItem *item in u.queryItems ?: @[])if(![@[@"app",@"platform",@"version",@"appKey",@"blob",@"huAdvanced"] containsObject:item.name])[q addObject:item];
     for(NSString *field in @[@"app",@"platform",@"version",@"appKey"])[q addObject:[NSURLQueryItem queryItemWithName:field value:self.identity[field]]];
-    u.queryItems=q; return u;
+    [q addObject:[NSURLQueryItem queryItemWithName:@"huAdvanced" value:@"1"]];u.queryItems=q; return u;
 }
 - (void)active {
     __block BOOL ok; HUMain(^{ok=!self.disposed && UIApplication.sharedApplication.applicationState==UIApplicationStateActive;});
@@ -416,10 +426,14 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
         [self active]; HURequire(NSProcessInfo.processInfo.systemUptime<deadline,@"Update download deadline exceeded");
         if(![self validBlob:e]){
             NSURLComponents *bu=[u copy]; bu.queryItems=[bu.queryItems arrayByAddingObject:[NSURLQueryItem queryItemWithName:@"blob" value:e[@"sha256"]]];
-            NSUInteger size=[e[@"size"] unsignedIntegerValue],base=bytes; __block NSUInteger lastPercent=NSUIntegerMax;
-            NSData *data=HURequest(bu.URL,size,NO,^(NSUInteger n){NSUInteger pct=total ? (base+n)*100/total : 0;if(pct!=lastPercent){lastPercent=pct;[self updateProgress:@"downloading" files:processed count:files.count bytes:base+n total:total];}});
+            NSUInteger size=[e[@"size"] unsignedIntegerValue],patchBytes=0;
+            NSData *data=HUAdvancedTryDelta(e,self.bundleWWW,self.directory,u,&patchBytes);bytes+=patchBytes;
+            if(!data){
+                NSUInteger base=bytes; __block NSUInteger lastPercent=NSUIntegerMax;
+                data=HURequest(bu.URL,size,NO,^(NSUInteger n){NSUInteger pct=total ? (base+n)*100/total : 0;if(pct!=lastPercent){lastPercent=pct;[self updateProgress:@"downloading" files:processed count:files.count bytes:base+n total:total];}});bytes+=size;
+            }
             HURequire(data.length==size && [HUHash(data) isEqual:e[@"sha256"]],@"Downloaded file hash or size mismatch");
-            [self active];HURequire([data writeToURL:[self blob:e[@"sha256"]] options:NSDataWritingAtomic error:NULL],@"Cannot save verified file"); bytes+=size;downloaded++;
+            [self active];HURequire([data writeToURL:[self blob:e[@"sha256"]] options:NSDataWritingAtomic error:NULL],@"Cannot save verified file");downloaded++;
         }else reused++;
         processed++;[self updateProgress:@"verifying" files:processed count:files.count bytes:bytes total:total];
     }}
@@ -441,7 +455,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     NSURLRequest *req=task.request;NSURL *url=req.URL;
     if(self.startupError || ![url.scheme.lowercaseString isEqual:self.scheme.lowercaseString] || ![url.host.lowercaseString isEqual:self.host] || url.port || url.user || url.password || ![req.HTTPMethod isEqual:@"GET"])return NO;
     NSString *path=url.path ?: @"";if([path hasPrefix:@"/"])path=[path substringFromIndex:1]; if(!path.length || !path.pathExtension.length)path=self.startPage;
-    if(!HUPath(path))return NO;
+    if(!HUPath(path)&&!HUAdvancedWrapperPath(path))return NO;
     NSDictionary *entry=self.launch[path];
     if(!entry)return NO;
     self.interceptedRequests++;

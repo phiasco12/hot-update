@@ -1,6 +1,6 @@
 {
   "name": "cordova-plugin-company-hot-update",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "Signed JavaScript hotfix proof of concept",
   "cordova": {
     "id": "cordova-plugin-company-hot-update",
@@ -14,5 +14,17 @@
     "cordova-android",
     "cordova-ios"
   ],
-  "private": true
+  "private": true,
+  "files": [
+    "plugin.xml",
+    "www/hot-update.js",
+    "src/android/HotUpdate.java",
+    "src/android/NativeUpdateUI.java",
+    "src/ios/CompanyHotUpdate.h",
+    "src/ios/CompanyHotUpdate.m",
+    "src/android/HUBytePatch.java",
+    "src/android/HUAdvanced.java",
+    "src/ios/HUAdvanced.h",
+    "src/android/hotupdate.gradle"
+  ]
 }
