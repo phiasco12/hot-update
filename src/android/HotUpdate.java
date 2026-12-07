@@ -76,6 +76,40 @@ public final class HotUpdate extends CordovaPlugin {
 
     private static final AtomicBoolean busy = new AtomicBoolean(false);
     private Context context() { return cordova.getActivity().getApplicationContext(); }
+    // Random installation ID for monthly usage. Never use hardware or advertising IDs.
+    // Keep it outside the version-scoped update cache and Android Auto Backup.
+    private static String huInstallationId;
+    private static synchronized String installationId(Context context) {
+        if (huInstallationId != null) return huInstallationId;
+        try {
+            java.io.File dir = context.getNoBackupFilesDir();
+            if (dir == null || !dir.isDirectory()) return null;
+            android.util.AtomicFile file = new android.util.AtomicFile(new java.io.File(dir, "hotupdate-installation-v1"));
+            try {
+                String existing = new String(file.readFully(), java.nio.charset.StandardCharsets.US_ASCII);
+                if (existing.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
+                    huInstallationId = existing; return existing;
+                }
+            } catch (java.io.FileNotFoundException missing) {
+                // First launch. Other I/O failures are handled without blocking update checks.
+            }
+            String id = java.util.UUID.randomUUID().toString();
+            java.io.FileOutputStream stream = null;
+            try {
+                stream = file.startWrite();
+                stream.write(id.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                file.finishWrite(stream);
+                stream = null;
+                // A failed atomic write must not generate a new count on each launch.
+                String stored = new String(file.readFully(), java.nio.charset.StandardCharsets.US_ASCII);
+                if (!id.equals(stored)) return null;
+                huInstallationId = id; return id;
+            } catch (Exception failure) {
+                if (stream != null) file.failWrite(stream);
+                return null;
+            }
+        } catch (Exception ignored) { return null; }
+    }
     private JSONObject info() throws Exception {
         Context c = context();
         return new JSONObject().put("app", c.getPackageName()).put("platform", "android")
@@ -96,7 +130,7 @@ public final class HotUpdate extends CordovaPlugin {
     @Override public boolean execute(String action, JSONArray args, CallbackContext cb) {
         if ("getProgress".equals(action)) { cb.success(progress); return true; }
         if ("getInfo".equals(action)) {
-            try { cb.success(info()); } catch (Exception e) { cb.error("Cannot read application identity: "+e.getMessage()); }
+            try { JSONObject details=info(); String id=installationId(context()); if(id!=null)details.put("installationId",id); cb.success(details); } catch (Exception e) { cb.error("Cannot read application identity: "+e.getMessage()); }
             return true;
         }
         if ("getBuildInventory".equals(action) || "getRemotePluginConfig".equals(action)) {
@@ -518,6 +552,8 @@ public final class HotUpdate extends CordovaPlugin {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(10000); conn.setReadTimeout(10000); conn.setUseCaches(false);
             conn.setRequestProperty("Accept-Encoding", "identity");
+            String installation=installationId(context());
+            if(installation!=null)conn.setRequestProperty("X-HotUpdate-Installation",installation);
             int status = conn.getResponseCode();
             if (status == 204) return;
             if (status != 200) throw new Exception("Recovery HTTP " + status);

@@ -34,3 +34,7 @@ Visit the official HotUpdate platform to create your free account and follow the
 ## HotUpdate
 
 Update faster. Spend less. Build more.
+
+### Monthly active installations
+
+This version adds a randomly generated installation identifier to update manifest checks. It is not used for advertising, hardware identification or update authentication. The HotUpdate server counts observed installations once per application and platform per UTC calendar month. Reinstalling or clearing app data may create a new identifier. Rebuild once to include the native metering changes. Update verification, activation, rollback and partial-file delivery are unchanged. See https://app.hotupdate.workers.dev/tutorials/usage.html.

@@ -126,12 +126,38 @@ static void HUMain(dispatch_block_t block) { if (NSThread.isMainThread) block();
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error { self.error=error; dispatch_semaphore_signal(self.done); }
 @end
+// The identifier is random and stable across native versions; never use IDFA or a hardware ID.
+static NSString *HUInstallationId(void) {
+    static NSString *cached = nil;
+    @synchronized ([NSUUID class]) {
+        if (cached) return cached;
+        @try {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSURL *support = [[fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask] firstObject];
+            if (!support) return nil;
+            NSURL *folder = [support URLByAppendingPathComponent:@"hotupdate-metering" isDirectory:YES];
+            if (![fm createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:NULL]) return nil;
+            if (![folder setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL]) return nil;
+            NSURL *file = [folder URLByAppendingPathComponent:@"installation-v1" isDirectory:NO];
+            if ([fm fileExistsAtPath:file.path]) {
+                NSString *stored = [NSString stringWithContentsOfURL:file encoding:NSUTF8StringEncoding error:NULL];
+                if (!stored) return nil;
+                NSUUID *parsed = [[NSUUID alloc] initWithUUIDString:stored];
+                if (parsed) { cached = [[[parsed UUIDString] lowercaseString] copy]; return cached; }
+            }
+            NSString *identifier = [[[NSUUID UUID] UUIDString] lowercaseString];
+            if (![identifier writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:NULL]) return nil;
+            cached = [identifier copy]; return cached;
+        } @catch (NSException *ignored) { return nil; }
+    }
+}
 static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^progress)(NSUInteger)) {
     HUHTTP *d=[HUHTTP new]; d.limit=limit; d.bytes=[NSMutableData data]; d.done=dispatch_semaphore_create(0); d.progress=progress;
     NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
     cfg.timeoutIntervalForRequest=15; cfg.timeoutIntervalForResource=120; cfg.URLCache=nil; cfg.HTTPCookieStorage=nil; cfg.URLCredentialStorage=nil; cfg.HTTPShouldSetCookies=NO;
     NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg delegate:d delegateQueue:nil];
     NSMutableURLRequest *r=[NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:15];
+    if (allowEmpty) { NSString *installation=HUInstallationId(); if(installation) [r setValue:installation forHTTPHeaderField:@"X-HotUpdate-Installation"]; }
     [r setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"]; [r setValue:@"HotUpdate-iOS/1.1.0" forHTTPHeaderField:@"User-Agent"];
     NSURLSessionDataTask *task=[session dataTaskWithRequest:r]; [task resume];
     BOOL timeout=dispatch_semaphore_wait(d.done,dispatch_time(DISPATCH_TIME_NOW,125*NSEC_PER_SEC))!=0;
@@ -360,7 +386,7 @@ static NSData *HURequest(NSURL *url,NSUInteger limit,BOOL allowEmpty,void (^prog
     NSURLComponents *u=[NSURLComponents componentsWithString:text];
     HURequire([u.scheme.lowercaseString isEqual:@"https"] && u.host.length && !u.user && !u.password && !u.fragment && u.URL!=nil,@"HTTPS endpoint required");
     NSMutableArray *q=[NSMutableArray array];
-    for(NSURLQueryItem *item in u.queryItems ?: @[])if(![@[@"app",@"platform",@"version",@"appKey",@"blob",@"huAdvanced"] containsObject:item.name])[q addObject:item];
+    for(NSURLQueryItem *item in u.queryItems ?: @[])if(![@[@"app",@"platform",@"version",@"appKey",@"blob",@"huAdvanced",@"huInstallation"] containsObject:item.name])[q addObject:item];
     for(NSString *field in @[@"app",@"platform",@"version",@"appKey"])[q addObject:[NSURLQueryItem queryItemWithName:field value:self.identity[field]]];
     [q addObject:[NSURLQueryItem queryItemWithName:@"huAdvanced" value:@"1"]];u.queryItems=q; return u;
 }

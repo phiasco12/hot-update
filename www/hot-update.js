@@ -62,6 +62,7 @@ exports.checkAndApply = async function(endpoint, options) {
         info = await exports.getInfo();
         url.hash = '';
         url.searchParams.delete('blob');
+        url.searchParams.delete('huInstallation');
         url.searchParams.set('app', info.app);
         url.searchParams.set('platform', info.platform);
         url.searchParams.set('version', info.version);
@@ -76,6 +77,8 @@ exports.checkAndApply = async function(endpoint, options) {
         if (info.platform === 'android') {
             if (!/^hu_[0-9a-f]{32}$/.test(info.appKey || '')) throw new Error('HotUpdateAppKey is missing from native config.xml');
             url.searchParams.set('appKey', info.appKey);
+            // Query parameter avoids adding a CORS preflight to every manifest check.
+            if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(info.installationId || '')) url.searchParams.set('huInstallation', info.installationId);
         }
         var controller = new AbortController();
         timer = setTimeout(function() { controller.abort(); }, 15000);
@@ -116,6 +119,8 @@ exports.checkAndApply = async function(endpoint, options) {
 
         clearTimeout(timer);
 
+        // Do not include the metering identifier in the native blob download URL.
+        url.searchParams.delete('huInstallation');
         var result = await applyWithProgress([parts.join(''), url.toString()], options, info);
         applied = result.status === 'applied';
         return result;
